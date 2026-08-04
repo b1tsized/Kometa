@@ -86,7 +86,16 @@ class FakeMovie:
 
 class FakeMultiKeyLibrary:
     """Library stand-in that records whether filter_and_save_items() batches
-    its fetch_item() calls with a fetch_items() cache warm-up first."""
+    its fetch_item() calls with a fetch_items() cache warm-up first.
+
+    ``fetch_item_calls``/``fetch_items_calls`` are kept for callers that only
+    care about *which* keys were requested. ``calls`` is the load-bearing
+    piece: a single, shared, ordered timeline of tagged entries (one per
+    fetch_item() or fetch_items() invocation) so a test can assert the batch
+    call actually happened *before* the individual calls it's meant to warm,
+    not just that both happened somewhere. Two independent per-method lists
+    can't distinguish "batched first" from "batched last" -- a timeline can.
+    """
 
     def __init__(self, movie_map=None, show_map=None, items_by_key=None):
         self.movie_map = movie_map or {}
@@ -95,13 +104,16 @@ class FakeMultiKeyLibrary:
         self.items_by_key = items_by_key or {}
         self.fetch_item_calls = []
         self.fetch_items_calls = []
+        self.calls = []
 
     def fetch_item(self, rating_key):
         self.fetch_item_calls.append(rating_key)
+        self.calls.append(("fetch_item", rating_key))
         return self.items_by_key[rating_key]
 
     def fetch_items(self, rating_keys):
         self.fetch_items_calls.append(list(rating_keys))
+        self.calls.append(("fetch_items", list(rating_keys)))
         return [self.items_by_key[rk] for rk in rating_keys]
 
 
@@ -324,6 +336,15 @@ class TestFilterAndSaveItems:
 
         builder.filter_and_save_items([(123, "tmdb")])
 
+        # The load-bearing assertion: fetch_items() must appear *before* the
+        # fetch_item() calls it's meant to warm, not merely alongside them.
+        # Two independent per-method call lists can't tell "batched first"
+        # apart from "batched last" -- a single shared, ordered timeline can.
+        assert library.calls == [
+            ("fetch_items", [501, 502]),
+            ("fetch_item", 501),
+            ("fetch_item", 502),
+        ]
         assert library.fetch_items_calls == [[501, 502]]
         assert library.fetch_item_calls == [501, 502]
         assert builder.found_items == [movie1, movie2]
@@ -374,6 +395,11 @@ class TestFilterAndSaveItems:
 
         builder.filter_and_save_items([(123, "number")])
 
+        assert library.calls == [
+            ("fetch_items", [502, 503]),
+            ("fetch_item", 502),
+            ("fetch_item", 503),
+        ]
         assert library.fetch_items_calls == [[502, 503]]
         assert library.fetch_item_calls == [502, 503]
         assert builder.found_items == [movie2, movie3]

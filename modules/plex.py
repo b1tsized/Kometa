@@ -999,6 +999,13 @@ class Plex(Library):
                 logger.trace(e)
                 continue
             for item in results:
+                # Under the current single-threaded flow this recheck is unreachable --
+                # every key here came from `to_fetch`, which the loop above already
+                # filtered to exclude anything in `cached_items`, so `cached` is always
+                # None at this point. Kept anyway, purely defensive: it mirrors
+                # get_all()'s identical never-downgrade guard so this stays correct if
+                # a future change ever calls fetchItemsByKeys()/seeds here without going
+                # through that pre-filter first.
                 cached = self.cached_items.get(item.ratingKey)
                 if cached is None or not cached[1]:
                     self.cached_items[item.ratingKey] = (item, False)
