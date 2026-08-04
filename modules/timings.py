@@ -6,7 +6,7 @@ Design:
 - When KOMETA_TIMINGS is unset/false every entry point below is a guarded early return - near-zero overhead.
 - `track()` is a context manager for scoping an arbitrary block of code.
 - `timed()` is a decorator for scoping an entire method with minimal diff noise at call sites.
-- `wrap_cache_methods()` instruments every query_/update_ method on modules.cache.Cache from one call site.
+- `wrap_cache_methods()` instruments every query_/update_/populate_ method on modules.cache.Cache from one call site.
 - `instrument_session()` instruments a requests.Session so every HTTP call it makes is timed and tagged
   by source, regardless of which library (plexapi/tmdbapis/arrapi/in-repo modules) issued the request.
 """
@@ -355,9 +355,12 @@ def timed(phase, source_arg=None):
     return decorator
 
 
-def wrap_cache_methods(cls, prefixes=("query_", "update_")):
-    """Class decorator: wraps every query_*/update_* method on `cls` with call-count/time/hit-miss
-    tracking in one place, instead of hand-instrumenting ~50 near-identical cache methods."""
+def wrap_cache_methods(cls, prefixes=("query_", "update_", "populate_")):
+    """Class decorator: wraps every query_*/update_*/populate_* method on `cls` with call-count/
+    time/hit-miss tracking in one place, instead of hand-instrumenting ~50 near-identical cache
+    methods. populate_* (e.g. populate_imdb_bulk/populate_imdb_bulk_episodes) is treated the same
+    as update_* below -- not a query, so no hit/miss tracking -- since it doesn't return a lookup
+    result to classify as a hit or a miss."""
     if not ENABLED:
         return cls
     for name, attr in list(vars(cls).items()):

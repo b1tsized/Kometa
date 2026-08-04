@@ -134,6 +134,50 @@ def test_wrap_cache_methods_records_hit_and_miss(enabled_registry, monkeypatch):
     assert update_bucket["calls"] == 1
 
 
+def test_wrap_cache_methods_instruments_populate_prefix(enabled_registry, monkeypatch):
+    """Regression: populate_* methods (e.g. Cache.populate_imdb_bulk/
+    populate_imdb_bulk_episodes -- the cold IMDb bulk-table population, the single
+    most expensive thing Cache does) must be instrumented like update_*, not silently
+    skipped because they match neither the query_ nor update_ prefix."""
+    monkeypatch.setattr(timings_module, "ENABLED", True)
+
+    class FakeCache:
+        def populate_thing(self, rows):
+            return len(list(rows))
+
+    WrappedCache = wrap_cache_methods(FakeCache)
+    cache = WrappedCache()
+
+    assert cache.populate_thing([1, 2, 3]) == 3
+
+    # Not treated as a query (no hit/miss tracking -- populate_* doesn't return a lookup result).
+    assert "populate_thing" not in enabled_registry.cache_hit_rates()
+    populate_bucket = enabled_registry.buckets[(None, None, "cache", "populate_thing", None)]
+    assert populate_bucket["calls"] == 1
+
+
+def test_wrap_cache_methods_wraps_real_cache_populate_methods(monkeypatch):
+    """The real modules.cache.Cache.populate_imdb_bulk/populate_imdb_bulk_episodes -- the
+    cold IMDb bulk-table population this finding is about -- must actually get wrapped
+    when instrumentation is on, not just theoretically match a prefix.
+
+    Wraps a clone of the class rather than the live modules.cache.Cache: wrap_cache_methods
+    mutates its argument in place via setattr(cls, name, wrapped), and Cache is a shared,
+    process-wide, module-level class that other tests also import.
+    """
+    import modules.cache as cache_module
+
+    CacheClone = type("CacheClone", cache_module.Cache.__bases__, dict(cache_module.Cache.__dict__))
+    original_populate_imdb_bulk = CacheClone.__dict__["populate_imdb_bulk"]
+    original_populate_imdb_bulk_episodes = CacheClone.__dict__["populate_imdb_bulk_episodes"]
+
+    monkeypatch.setattr(timings_module, "ENABLED", True)
+    WrappedClone = wrap_cache_methods(CacheClone)
+
+    assert WrappedClone.__dict__["populate_imdb_bulk"] is not original_populate_imdb_bulk
+    assert WrappedClone.__dict__["populate_imdb_bulk_episodes"] is not original_populate_imdb_bulk_episodes
+
+
 def test_wrap_cache_methods_is_noop_when_globally_disabled(monkeypatch):
     monkeypatch.setattr(timings_module, "ENABLED", False)
 
