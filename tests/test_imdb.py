@@ -321,15 +321,15 @@ class TestIdsFromChart:
 
 
 # ---------------------------------------------------------------------------
-# Streaming title.* interface regression tests (Task 1: modules/imdb.py
+# Streaming title.* interface regression tests (modules/imdb.py
 # _interface_rows, _interface, episode_ratings).
 #
-# Task 1 rewrote title.episode reading to stream instead of materialising all
-# ~9.8M rows, and pooled the ~29 distinct genre strings in title.basics. These
-# tests pin the behaviour on small synthetic gzipped-TSV fixtures written to
-# tmp_path -- no network call is ever made. requests.get_stream is the only
-# network call in this path, so it is stubbed to copy a local fixture to the
-# requested location.
+# title.episode reading streams instead of materialising all ~9.8M rows, and
+# pools the ~29 distinct genre strings in title.basics. These tests pin the
+# behaviour on small synthetic gzipped-TSV fixtures written to tmp_path -- no
+# network call is ever made. requests.get_stream is the only network call in
+# this path, so it is stubbed to copy a local fixture to the requested
+# location.
 # ---------------------------------------------------------------------------
 
 
@@ -361,10 +361,13 @@ def _stub_get_stream(fixtures):
 class TestInterfaceStreaming:
 
     def test_header_row_is_retained_in_ratings(self, tmp_path):
-        """Global Constraint 2: the TSV header is fed through csv.reader like any
-        other row -- it must NOT be skipped, even though this produces the junk
-        entry ratings["tconst"] = "averageRating". A future "cleanup" that adds
-        next(reader) to skip it would change this and must fail here.
+        """The TSV header is fed through csv.reader like any other row -- it must NOT
+        be skipped, even though this produces the junk entry
+        ratings["tconst"] = "averageRating". The junk entry is harmless (no real IMDb
+        ID collides with "tconst") and reference output digests were captured with it
+        present, so skipping the header would silently change output. A future
+        "cleanup" that adds next(reader) to skip it would change this and must fail
+        here.
         """
         fixture = tmp_path / "src_ratings.tsv.gz"
         _write_gzip_tsv(
@@ -440,8 +443,9 @@ class TestInterfaceStreaming:
         """episode_ratings must build the same nested parent/season/episode dict
         that the pre-streaming (fully materialised) implementation built. The
         expected dict is computed independently from the same rows -- including
-        the header row (Global Constraint 2) -- rather than hand-derived, and
-        an episode id absent from ratings entirely must be skipped, not KeyError.
+        the header row, which csv.reader does not skip (see
+        test_header_row_is_retained_in_ratings above) -- rather than hand-derived,
+        and an episode id absent from ratings entirely must be skipped, not KeyError.
         """
         monkeypatch.setattr("modules.imdb.logger", FakeLogger())
 
@@ -470,7 +474,7 @@ class TestInterfaceStreaming:
         imdb = IMDb(requests=requests, cache=None, default_dir=str(tmp_path))
 
         # Reference: the pre-streaming algorithm applied to the same rows,
-        # header included per Global Constraint 2.
+        # header row included since csv.reader does not skip it.
         reference_ratings = {line[0]: line[1] for line in ratings_rows}
         expected = {}
         for imdb_id, parent_id, season_num, episode_num in episode_rows:
@@ -484,10 +488,11 @@ class TestInterfaceStreaming:
         assert "tt0200001" not in result
 
     def test_no_tsv_created_and_stale_tsv_removed(self, tmp_path):
-        """Global Constraint 4: a pre-existing title.episode.tsv (left behind by
-        an older version that died mid-run) is removed, and the streaming
-        implementation never creates one of its own -- checked both mid-stream
-        and after the interface finishes, not just at the very end.
+        """A pre-existing title.episode.tsv (left behind by an older, pre-streaming
+        version that wrote a ~1 GB intermediate .tsv and could die mid-run before
+        deleting it) is removed, and the streaming implementation never creates one
+        of its own -- checked both mid-stream and after the interface finishes, not
+        just at the very end.
         """
         tsv_path = tmp_path / "title.episode.tsv"
         tsv_path.write_text("stale leftover from a version that died mid-run")
@@ -538,7 +543,7 @@ class TestInterfaceStreaming:
 
 
 # ---------------------------------------------------------------------------
-# Task 4: prefetch() and the cache-backed get_rating/get_genres/get_episode_rating
+# prefetch() and the cache-backed get_rating/get_genres/get_episode_rating
 # path (modules/cache.py's imdb_bulk_ratings/imdb_bulk_genres/imdb_bulk_episodes
 # tables).
 #
@@ -704,8 +709,9 @@ class TestPrefetchCacheBacked:
         assert cached.get_episode_rating("tt0200001", 1, 1) is None
 
     def test_cache_none_getters_match_phase1_behaviour(self, tmp_path):
-        """P2-6: with cache=None, get_rating/get_genres/get_episode_rating behave
-        exactly like Phase 1 -- no crash, correct values, nothing silently skipped."""
+        """With cache=None, get_rating/get_genres/get_episode_rating must fall back to
+        the pre-cache in-memory implementation and behave exactly like it -- no crash,
+        correct values, nothing silently skipped."""
         fixtures = _write_bulk_fixtures(tmp_path)
         requests = MagicMock()
         requests.get_stream.side_effect = _stub_get_stream(fixtures)

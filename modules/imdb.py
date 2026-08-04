@@ -483,8 +483,9 @@ class IMDb:
         # Freshness window (days) for the cache-backed title.ratings/basics/episode bulk
         # tables. Deliberately separate from the general cache_expiration (often 30-60+
         # days): IMDb republishes these datasets daily, so reusing the general expiration
-        # would let ratings go stale for weeks. Not yet wired to config.yml - config.py's
-        # call site passes no value, so this default is what's in effect today.
+        # would let ratings go stale for weeks. Not currently user-configurable -
+        # config.py's IMDb(...) call site passes no value, so this default of 1 is what's
+        # in effect for every install today.
         self.imdb_interface_expiration = imdb_interface_expiration
         self._ratings = None
         self._genres = None
@@ -952,8 +953,10 @@ class IMDb:
         gz = os.path.join(self.default_dir, f"title.{interface}.tsv.gz")
         tsv = os.path.join(self.default_dir, f"title.{interface}.tsv")
 
-        # No longer written, but remove any left behind by an older version (see
-        # Global Constraint 4) so it is not orphaned on disk forever.
+        # The streaming reader below no longer writes a decompressed .tsv, but earlier
+        # Kometa versions did (and left it behind ~1 GB at a time if the run died
+        # mid-stream) -- so any upgrading user still has one on disk that nothing else
+        # will ever remove. Clean it up here rather than leave it orphaned forever.
         for stale in (gz, tsv):
             if os.path.exists(stale):
                 os.remove(stale)
@@ -1040,12 +1043,17 @@ class IMDb:
         `_prefetched_episodes`. A warm, fresh cache does zero downloads here.
 
         Without a cache (`cache: false`): there is nowhere to put a small subset, so
-        this instead warms the same full in-memory dicts Phase 1 always built - calling
-        prefetch() first saves nothing in that mode, but it is harmless and correct to
-        call it anyway (P2-6).
+        this instead warms the same full in-memory dicts the pre-cache implementation
+        always built - calling prefetch() first saves nothing in that mode, but it must
+        not crash and must not silently skip ratings, so it is harmless and correct to
+        call it anyway.
 
-        Safe to call more than once (e.g. once per library) - each call only fetches
-        ids not already covered by a previous call, and results accumulate.
+        Safe to call more than once (e.g. once per library) - results accumulate in
+        `_prefetched_ratings`/`_prefetched_genres`/`_prefetched_episodes`. Each call
+        re-queries the cache (or, without a cache, re-derives the full in-memory dicts,
+        which are memoized after the first call) for the *entire* `imdb_ids`/`parent_ids`
+        list passed in, not just ids left uncovered by a prior call - it does not track
+        which ids were already prefetched.
         """
         imdb_ids = list(dict.fromkeys(i for i in (imdb_ids or []) if i))
         parent_ids = list(dict.fromkeys(i for i in (parent_ids or []) if i))

@@ -421,7 +421,7 @@ class TestModuleConstants:
 
 
 # ---------------------------------------------------------------------------
-# IMDb prefetch (Task 5): run_operations() must call config.IMDb.prefetch() once
+# IMDb prefetch: run_operations() must call config.IMDb.prefetch() once
 # per library run -- never per item, never per operation -- and only when a
 # library actually has an IMDb-backed rating/genre/episode-rating operation
 # configured. See modules/imdb.py:1032 (prefetch) and the three getters it feeds:
