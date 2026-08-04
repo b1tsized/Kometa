@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Add a `plex.container_size` setting (default `500`, range 100-2000, global or per-library like `timeout`/`db_cache`) controlling how many items `Plex.get_all()` requests per page, cutting the number of paginated listing requests on large libraries roughly 5x.
+
+### Performance
+- Stream IMDb's `title.episode.tsv.gz` instead of loading its ~9.8M rows into memory, and share one string per distinct genre when parsing `title.basics`. Removes the ~1 GB temporary `.tsv` file previously written on every IMDb dataset download and cuts peak memory for IMDb-backed rating/genre operations by multiple gigabytes.
+- Cache IMDb's ratings/genres/episode-ratings datasets in the SQLite cache (refreshed at most once a day) instead of holding them fully in memory, and prefetch only the ids a library actually needs, once per library run instead of once per item. This is the largest contributor to this release's memory reduction; it grows the cache database by roughly 400 MB (see the `cache` setting docs) but a warm cache needs zero re-downloads, and behavior with `cache: false` is unchanged.
+- Release each library's Plex item caches as soon as its work finishes instead of holding them for the rest of the run — on a library with roughly 4,000 movies / 47,000 episodes / 22,000 tracks this alone retained about 1.1 GB. Retained memory now scales with the largest single library rather than the sum of every configured library.
+- `Plex.get_all()` now seeds its item cache at every level (season/episode/track), not just top-level, halving a cold item fetch from two Plex requests down to one and avoiding tens of thousands of redundant requests on large TV/music libraries.
+- Add a batched multi-key item fetch and use it to warm the cache before individual lookups whenever an ID maps to more than one rating key (duplicate content, or a season/episode expansion), turning many per-item requests into one batched request.
+- Resolve a season/episode/album's parent `titleSort` from the item cache instead of always requesting it over the network, and reuse an already-fetched child episode/track list within a single overlay pass instead of re-fetching it.
+
 ## [v2.4.6] - 2026-07-30
 ### Added
 - Add `folder_location` and `folder_location.not` Plex search attributes for movie, show, and track-level music smart collections and Plex searches, using the root folders configured on the Plex library.

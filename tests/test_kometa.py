@@ -223,6 +223,76 @@ def test_missing_builder_parts_are_summarized() -> None:
         assert _summarize_log_message(message) == expected
 
 
+def test_run_order_loop_is_wrapped_in_item_cache() -> None:
+    """Regression: cached_items/_all_items must be released when a library finishes.
+
+    ``Library.item_cache()`` (modules/library.py) clears the per-item Plex
+    object caches in a ``finally`` block once a library's run_order
+    completes -- including when it raises. If the ``with
+    library.item_cache():`` wrapper around the run_order loop in
+    ``run_libraries`` were removed (e.g. during a refactor), those caches
+    would accumulate for the life of the process again, across every
+    library on ``config.libraries``.
+    """
+    tree = _module_ast()
+
+    def wraps_run_order_loop(with_node: ast.With) -> bool:
+        for sub in ast.walk(with_node):
+            if isinstance(sub, ast.For) and isinstance(sub.iter, ast.Attribute) and sub.iter.attr == "run_order" and isinstance(sub.iter.value, ast.Name) and sub.iter.value.id == "library":
+                return True
+        return False
+
+    found = False
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.With):
+            continue
+        for item in node.items:
+            call = item.context_expr
+            if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "item_cache" and isinstance(call.func.value, ast.Name) and call.func.value.id == "library" and wraps_run_order_loop(node):
+                found = True
+                break
+        if found:
+            break
+
+    assert found, (
+        "Expected `with library.item_cache():` to wrap `for run_type in library.run_order:` " "in kometa.py's run_libraries(). Without it, cached_items/_all_items are never " "released and accumulate across every library for the life of the process."
+    )
+
+
+def test_run_again_loop_is_wrapped_in_item_cache() -> None:
+    """Regression: the "run again" path must release cached_items/_all_items too.
+
+    ``library.map_guids(library.cache_items())`` re-populates ``cached_items`` for
+    every ``run_again`` library. Without a ``with library.item_cache():`` wrapper
+    around that block (mirroring the main ``run_order`` loop's wrap), those caches
+    accumulate across every run-again library for the life of the process, same as
+    the bug the main loop's wrap fixed.
+    """
+    tree = _module_ast()
+
+    def wraps_run_again_loop(with_node: ast.With) -> bool:
+        for sub in ast.walk(with_node):
+            if isinstance(sub, ast.For) and isinstance(sub.iter, ast.Attribute) and sub.iter.attr == "run_again" and isinstance(sub.iter.value, ast.Name) and sub.iter.value.id == "library":
+                return True
+        return False
+
+    found = False
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.With):
+            continue
+        for item in node.items:
+            call = item.context_expr
+            if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "item_cache" and isinstance(call.func.value, ast.Name) and call.func.value.id == "library" and wraps_run_again_loop(node):
+                found = True
+                break
+        if found:
+            break
+
+    assert found, (
+        "Expected `with library.item_cache():` to wrap `for builder in library.run_again:` " "in kometa.py. Without it, cached_items/_all_items populated by " "`library.map_guids(library.cache_items())` are never released for run-again libraries."
+    )
+
+
 def test_status_summary_skips_empty_tables() -> None:
     """Regression for the run-status table header.
 

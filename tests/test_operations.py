@@ -418,3 +418,196 @@ class TestModuleConstants:
 
         values = list(tmdb_release_types.values())
         assert len(values) == len(set(values)), "tmdb_release_types has duplicate IDs"
+
+
+# ---------------------------------------------------------------------------
+# IMDb prefetch: run_operations() must call config.IMDb.prefetch() once
+# per library run -- never per item, never per operation -- and only when a
+# library actually has an IMDb-backed rating/genre/episode-rating operation
+# configured. See modules/imdb.py:1032 (prefetch) and the three getters it feeds:
+# get_rating (operations.py:~506), get_genres (~589), get_episode_rating (~1290).
+# ---------------------------------------------------------------------------
+
+
+def make_full_library(**overrides):
+    """Return a MagicMock library configured so Operations.run_operations() can run
+    to completion with an empty item list. Every top-level operation guard in
+    run_operations defaults to False/None/[] so only the IMDb-prefetch code path
+    (driven by config + these attributes, not by the per-item loop) is exercised.
+    Individual attributes can be overridden via kwargs.
+    """
+    library = MagicMock()
+    library.name = "Test Library"
+    library.split_duplicates = False
+    library.update_blank_track_titles = False
+    library.items_library_operation = True
+    library.assets_for_all = False
+    library.get_all.return_value = []
+    library.is_show = False
+    library.is_movie = True
+    library.imdb_map = {}
+    library.mass_audience_rating_update = None
+    library.mass_critic_rating_update = None
+    library.mass_user_rating_update = None
+    library.mass_genre_update = None
+    library.mass_episode_audience_rating_update = None
+    library.mass_episode_critic_rating_update = None
+    library.mass_episode_user_rating_update = None
+    library.radarr_add_all_existing = False
+    library.sonarr_add_all_existing = False
+    library.radarr_remove_by_tag = None
+    library.sonarr_remove_by_tag = None
+    library.delete_collections = False
+    library.show_unmanaged = False
+    library.show_unconfigured = False
+    library.mass_collection_mode = False
+    library.metadata_backup = None
+    for key, value in overrides.items():
+        setattr(library, key, value)
+    return library
+
+
+def make_full_ops(config_imdb=Ellipsis, **library_overrides):
+    """Return an Operations instance wired to a MagicMock config and a fully-mocked
+    library (see make_full_library). Pass config_imdb=None to simulate no IMDb source
+    configured; omit it to get a fresh MagicMock (asserted on via .prefetch).
+    """
+    library = make_full_library(**library_overrides)
+    config = MagicMock()
+    if config_imdb is not Ellipsis:
+        config.IMDb = config_imdb
+    return Operations(config=config, library=library)
+
+
+class TestImdbPrefetchArgs:
+    """Unit tests for the pure `_imdb_prefetch_args(library)` helper that decides
+    what to pass to `IMDb.prefetch()` -- or whether to call it at all."""
+
+    def test_no_imdb_operation_returns_none_none(self):
+        from modules.operations import _imdb_prefetch_args
+
+        library = make_full_library()
+        assert _imdb_prefetch_args(library) == (None, None), "No IMDb-backed operation configured -> prefetch must be skipped entirely"
+
+    def test_non_imdb_rating_source_is_ignored(self):
+        """mass_audience_rating_update configured, but with a non-IMDb source -> still no prefetch."""
+        from modules.operations import _imdb_prefetch_args
+
+        library = make_full_library(mass_audience_rating_update=["tmdb"], imdb_map={"tt1": [1]})
+        assert _imdb_prefetch_args(library) == (None, None)
+
+    def test_imdb_rating_source_returns_ids(self):
+        from modules.operations import _imdb_prefetch_args
+
+        library = make_full_library(mass_audience_rating_update=["imdb"], imdb_map={"tt1000001": [1], "tt1000002": [2]})
+        imdb_ids, parent_ids = _imdb_prefetch_args(library)
+        assert sorted(imdb_ids) == ["tt1000001", "tt1000002"]
+        assert parent_ids is None
+
+    def test_imdb_genre_source_returns_ids(self):
+        from modules.operations import _imdb_prefetch_args
+
+        library = make_full_library(mass_genre_update=["imdb"], imdb_map={"tt1": [1]})
+        imdb_ids, parent_ids = _imdb_prefetch_args(library)
+        assert imdb_ids == ["tt1"]
+        assert parent_ids is None
+
+    def test_episode_rating_requires_show_library(self):
+        """Episode ratings only apply to show libraries; a movie library configuring
+        mass_episode_audience_rating_update (which shouldn't happen via config
+        validation, but guard defensively) must not trigger a prefetch."""
+        from modules.operations import _imdb_prefetch_args
+
+        library = make_full_library(is_show=False, mass_episode_audience_rating_update=["imdb"], imdb_map={"tt1": [1]})
+        assert _imdb_prefetch_args(library) == (None, None)
+
+    def test_episode_rating_on_show_library_returns_parent_ids_only(self):
+        """Episode-only config must not also pull the ratings/genres bulk table."""
+        from modules.operations import _imdb_prefetch_args
+
+        library = make_full_library(is_show=True, mass_episode_critic_rating_update=["imdb"], imdb_map={"tt1": [1]})
+        imdb_ids, parent_ids = _imdb_prefetch_args(library)
+        assert imdb_ids == [], "regular ratings/genres weren't requested; imdb_ids must stay empty"
+        assert parent_ids == ["tt1"]
+
+    def test_both_rating_and_episode_rating_share_library_imdb_ids(self):
+        from modules.operations import _imdb_prefetch_args
+
+        library = make_full_library(is_show=True, mass_user_rating_update=["imdb"], mass_episode_user_rating_update=["imdb"], imdb_map={"tt1": [1]})
+        imdb_ids, parent_ids = _imdb_prefetch_args(library)
+        assert imdb_ids == ["tt1"]
+        assert parent_ids == ["tt1"]
+
+
+class TestRunOperationsCallsImdbPrefetch:
+    """Integration tests: Operations.run_operations() calls config.IMDb.prefetch()
+    exactly once per run, with the library's own IMDb ids, only when an IMDb-backed
+    operation is actually configured."""
+
+    def test_prefetch_called_once_when_imdb_rating_configured(self):
+        ops = make_full_ops(mass_audience_rating_update=["imdb"], imdb_map={"tt1000001": [1], "tt1000002": [2]})
+        ops.run_operations()
+        ops.config.IMDb.prefetch.assert_called_once()
+        args, kwargs = ops.config.IMDb.prefetch.call_args
+        assert sorted(args[0]) == ["tt1000001", "tt1000002"], "prefetch must receive the library's actual IMDb ids, not a placeholder"
+        assert kwargs.get("parent_ids") is None
+
+    def test_prefetch_not_called_when_no_imdb_operation_configured(self):
+        """items_library_operation is True (mass_audience_rating_update is set), but
+        its source is tmdb, not imdb -- prefetch must be skipped entirely, not called
+        with empty ids."""
+        ops = make_full_ops(mass_audience_rating_update=["tmdb"])
+        ops.run_operations()
+        ops.config.IMDb.prefetch.assert_not_called()
+
+    def test_prefetch_not_called_when_items_library_operation_false(self):
+        ops = make_full_ops(items_library_operation=False)
+        ops.run_operations()
+        ops.config.IMDb.prefetch.assert_not_called()
+
+    def test_prefetch_passes_actual_library_imdb_ids(self):
+        """Assert on the argument itself, not just that prefetch was called."""
+        ops = make_full_ops(mass_genre_update=["imdb"], imdb_map={"tt0100001": [10], "tt0200002": [20], "tt0300003": [30]})
+        ops.run_operations()
+        args, _ = ops.config.IMDb.prefetch.call_args
+        assert sorted(args[0]) == ["tt0100001", "tt0200002", "tt0300003"]
+
+    def test_episode_rating_configured_passes_parent_ids(self):
+        ops = make_full_ops(is_show=True, mass_episode_audience_rating_update=["imdb"], imdb_map={"tt0800000": [1]})
+        ops.run_operations()
+        ops.config.IMDb.prefetch.assert_called_once()
+        args, kwargs = ops.config.IMDb.prefetch.call_args
+        assert args[0] == []
+        assert kwargs.get("parent_ids") == ["tt0800000"]
+
+    def test_prefetch_called_exactly_once_not_per_item(self):
+        """Regression guard: prefetch is driven by config + imdb_map, not by the
+        per-item loop. Multiple items must not multiply the call count -- placing
+        the call inside the item loop would defeat the entire point of prefetch."""
+        from modules.util import Failed
+
+        ops = make_full_ops(mass_critic_rating_update=["imdb"], imdb_map={"tt1": [1], "tt2": [2]})
+        ops.library.get_all.return_value = [MagicMock(), MagicMock(), MagicMock()]
+        # Every item fails to reload, so the (irrelevant, here) per-item body is
+        # skipped cleanly -- what's under test is the call count of prefetch, which
+        # happens once before the loop starts.
+        ops.library.reload.side_effect = Failed("skip")
+        ops.run_operations()
+        ops.config.IMDb.prefetch.assert_called_once()
+
+    def test_no_imdb_configured_does_not_crash(self):
+        """config.IMDb is None (no IMDb source configured at all) -> prefetch must
+        not be attempted, and run_operations() must not crash reaching for it."""
+        ops = make_full_ops(config_imdb=None, mass_audience_rating_update=["imdb"], imdb_map={"tt1": [1]})
+        ops.run_operations()  # must not raise
+        assert ops.config.IMDb is None
+
+    def test_cache_none_does_not_crash_or_change_behaviour(self):
+        """config.Cache is None (cache: false). Operations never touches config.Cache
+        directly for this path -- the prefetch call must behave identically."""
+        ops = make_full_ops(mass_user_rating_update=["imdb"], imdb_map={"tt1": [1]})
+        ops.config.Cache = None
+        ops.run_operations()  # must not raise
+        ops.config.IMDb.prefetch.assert_called_once()
+        args, _ = ops.config.IMDb.prefetch.call_args
+        assert args[0] == ["tt1"]

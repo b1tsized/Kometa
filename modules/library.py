@@ -1,6 +1,7 @@
 import os
 import time
 from abc import ABC, abstractmethod
+from contextlib import contextmanager
 
 from PIL import Image
 
@@ -46,6 +47,10 @@ class Library(ABC):
         self.plex_map = {}
         self.plex_map_levels = set()
         self.cached_items = {}
+        # Subclasses (currently only Plex) may repopulate this with real data, but
+        # item_cache() (below) clears it unconditionally on every Library instance, so the
+        # base class must be the one to define it rather than leaving it to a subclass.
+        self._all_items = []
         self.run_again = []
         self.type = ""
         self.config = config
@@ -581,6 +586,27 @@ class Library(ABC):
         for item in items:
             self.cached_items[item.ratingKey] = (item, False)
         return items
+
+    @contextmanager
+    def item_cache(self):
+        """Release the per-item Plex object caches once the wrapped block finishes.
+
+        ``cached_items`` and ``_all_items`` accumulate every Plex item object the
+        library touches and are never cleared otherwise. Since every ``Library``
+        stays alive on ``config.libraries`` for the whole process, that memory is
+        additive across libraries. Both caches are safe to drop: ``fetch_item``
+        and ``get_all`` fall back to a network fetch on a miss, and playlists
+        (which run after every library has finished) resolve items through the
+        small ID maps (``movie_map``, ``show_map``, ``imdb_map``, etc.), which
+        this does NOT clear.
+
+        Uses try/finally so the release still happens if the wrapped block raises.
+        """
+        try:
+            yield
+        finally:
+            self.cached_items.clear()
+            self._all_items = []
 
     def map_guids(self, items):
         for i, item in enumerate(items, 1):

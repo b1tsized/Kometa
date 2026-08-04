@@ -1,5 +1,9 @@
 """Tests for modules/imdb.py -- focused on parental_guide edge cases."""
 
+import gzip
+import shutil
+import sqlite3
+from datetime import datetime, timedelta
 from unittest.mock import MagicMock
 
 import pytest
@@ -7,6 +11,7 @@ from requests.exceptions import JSONDecodeError
 
 from modules.imdb import IMDb, graphql_url
 from modules.util import Failed
+from tests.conftest import FakeLogger
 
 
 def make_imdb(graph_response):
@@ -313,3 +318,425 @@ class TestIdsFromChart:
 
         with pytest.raises(Failed, match="No IMDb IDs found in HTML fallback for Top 250 Movies"):
             imdb._ids_from_chart("top_movies", "en")
+
+
+# ---------------------------------------------------------------------------
+# Streaming title.* interface regression tests (modules/imdb.py
+# _interface_rows, _interface, episode_ratings).
+#
+# title.episode reading streams instead of materialising all ~9.8M rows, and
+# pools the ~29 distinct genre strings in title.basics. These tests pin the
+# behaviour on small synthetic gzipped-TSV fixtures written to tmp_path -- no
+# network call is ever made. requests.get_stream is the only network call in
+# this path, so it is stubbed to copy a local fixture to the requested
+# location.
+# ---------------------------------------------------------------------------
+
+
+def _write_gzip_tsv(path, rows):
+    """Write ``rows`` (lists of str fields) as a tab-delimited gzip file at ``path``."""
+    body = "\n".join("\t".join(row) for row in rows) + "\n"
+    with gzip.open(path, "wt", encoding="utf-8", newline="") as f:
+        f.write(body)
+
+
+def _stub_get_stream(fixtures):
+    """Build a ``get_stream(url, location, info)`` stub.
+
+    Copies the fixture whose key appears as ``title.<key>.tsv.gz`` in the
+    requested URL to ``location`` -- mirrors what ``self.requests.get_stream``
+    would have downloaded, without touching the network.
+    """
+
+    def get_stream(url, location, info=None):
+        for interface, fixture_path in fixtures.items():
+            if f"title.{interface}.tsv.gz" in url:
+                shutil.copy(fixture_path, location)
+                return
+        raise AssertionError(f"Unexpected get_stream call for URL: {url}")
+
+    return get_stream
+
+
+class TestInterfaceStreaming:
+
+    def test_header_row_is_retained_in_ratings(self, tmp_path):
+        """The TSV header is fed through csv.reader like any other row -- it must NOT
+        be skipped, even though this produces the junk entry
+        ratings["tconst"] = "averageRating". The junk entry is harmless (no real IMDb
+        ID collides with "tconst") and reference output digests were captured with it
+        present, so skipping the header would silently change output. A future
+        "cleanup" that adds next(reader) to skip it would change this and must fail
+        here.
+        """
+        fixture = tmp_path / "src_ratings.tsv.gz"
+        _write_gzip_tsv(
+            fixture,
+            [
+                ["tconst", "averageRating", "numVotes"],
+                ["tt0000001", "5.6", "1645"],
+            ],
+        )
+        requests = MagicMock()
+        requests.get_stream.side_effect = _stub_get_stream({"ratings": fixture})
+        imdb = IMDb(requests=requests, cache=None, default_dir=str(tmp_path))
+
+        result = imdb.ratings
+
+        assert "tconst" in result
+        assert result["tconst"] == "averageRating"
+        assert result["tt0000001"] == "5.6"
+
+    def test_genre_pooling_preserves_values_and_shares_objects(self, tmp_path):
+        """Genre pooling must not change what genres[id] returns (value
+        equality), and every occurrence of the same genre string across rows
+        must be the *same* object (identity) -- that sharing is the entire
+        point of the memory optimisation, not just a nice-to-have.
+        """
+        fixture = tmp_path / "src_basics.tsv.gz"
+        _write_gzip_tsv(
+            fixture,
+            [
+                ["tconst", "titleType", "primaryTitle", "originalTitle", "isAdult", "startYear", "endYear", "runtimeMinutes", "genres"],
+                ["tt0000001", "movie", "A", "A", "0", "1990", "\\N", "90", "Action,Comedy"],
+                ["tt0000002", "movie", "B", "B", "0", "1991", "\\N", "95", "Comedy,Drama"],
+                ["tt0000003", "movie", "C", "C", "0", "1992", "\\N", "100", "Action"],
+            ],
+        )
+        requests = MagicMock()
+        requests.get_stream.side_effect = _stub_get_stream({"basics": fixture})
+        imdb = IMDb(requests=requests, cache=None, default_dir=str(tmp_path))
+
+        result = imdb.genres
+
+        assert result["tt0000001"] == ["Action", "Comedy"]
+        assert result["tt0000002"] == ["Comedy", "Drama"]
+        assert result["tt0000003"] == ["Action"]
+        # Identity, not just equality: the pooled "Action" string is literally
+        # the same object in row 1 and row 3, and likewise for "Comedy".
+        assert result["tt0000001"][0] is result["tt0000003"][0]
+        assert result["tt0000001"][1] is result["tt0000002"][0]
+
+    def test_backslash_n_genre_rows_excluded_from_basics(self, tmp_path):
+        """A row whose genres field is the literal IMDb null marker "\\N" is
+        excluded from the resulting dict entirely, matching current behaviour.
+        """
+        fixture = tmp_path / "src_basics_null.tsv.gz"
+        _write_gzip_tsv(
+            fixture,
+            [
+                ["tconst", "titleType", "primaryTitle", "originalTitle", "isAdult", "startYear", "endYear", "runtimeMinutes", "genres"],
+                ["tt0000001", "movie", "A", "A", "0", "1990", "\\N", "90", "Action"],
+                ["tt0000002", "movie", "B", "B", "0", "1991", "\\N", "95", "\\N"],
+            ],
+        )
+        requests = MagicMock()
+        requests.get_stream.side_effect = _stub_get_stream({"basics": fixture})
+        imdb = IMDb(requests=requests, cache=None, default_dir=str(tmp_path))
+
+        result = imdb.genres
+
+        assert result["tt0000001"] == ["Action"]
+        assert "tt0000002" not in result
+
+    def test_episode_ratings_matches_pre_streaming_reference(self, tmp_path, monkeypatch):
+        """episode_ratings must build the same nested parent/season/episode dict
+        that the pre-streaming (fully materialised) implementation built. The
+        expected dict is computed independently from the same rows -- including
+        the header row, which csv.reader does not skip (see
+        test_header_row_is_retained_in_ratings above) -- rather than hand-derived,
+        and an episode id absent from ratings entirely must be skipped, not KeyError.
+        """
+        monkeypatch.setattr("modules.imdb.logger", FakeLogger())
+
+        ratings_rows = [
+            ["tconst", "averageRating", "numVotes"],
+            ["tt1000001", "8.1", "500"],
+            ["tt1000002", "7.9", "450"],
+            ["tt1000003", "8.4", "600"],
+        ]
+        episode_rows = [
+            ["tconst", "parentTconst", "seasonNumber", "episodeNumber"],
+            ["tt1000001", "tt0100001", "1", "1"],
+            ["tt1000002", "tt0100001", "1", "2"],
+            ["tt1000003", "tt0100001", "2", "1"],
+            # Absent from ratings entirely -- must be skipped.
+            ["tt2000001", "tt0200001", "1", "1"],
+        ]
+
+        ratings_fixture = tmp_path / "src_ratings.tsv.gz"
+        episode_fixture = tmp_path / "src_episode.tsv.gz"
+        _write_gzip_tsv(ratings_fixture, ratings_rows)
+        _write_gzip_tsv(episode_fixture, episode_rows)
+
+        requests = MagicMock()
+        requests.get_stream.side_effect = _stub_get_stream({"ratings": ratings_fixture, "episode": episode_fixture})
+        imdb = IMDb(requests=requests, cache=None, default_dir=str(tmp_path))
+
+        # Reference: the pre-streaming algorithm applied to the same rows,
+        # header row included since csv.reader does not skip it.
+        reference_ratings = {line[0]: line[1] for line in ratings_rows}
+        expected = {}
+        for imdb_id, parent_id, season_num, episode_num in episode_rows:
+            if imdb_id not in reference_ratings:
+                continue
+            expected.setdefault(parent_id, {}).setdefault(season_num, {})[episode_num] = reference_ratings[imdb_id]
+
+        result = imdb.episode_ratings
+
+        assert result == expected
+        assert "tt0200001" not in result
+
+    def test_no_tsv_created_and_stale_tsv_removed(self, tmp_path):
+        """A pre-existing title.episode.tsv (left behind by an older, pre-streaming
+        version that wrote a ~1 GB intermediate .tsv and could die mid-run before
+        deleting it) is removed, and the streaming implementation never creates one
+        of its own -- checked both mid-stream and after the interface finishes, not
+        just at the very end.
+        """
+        tsv_path = tmp_path / "title.episode.tsv"
+        tsv_path.write_text("stale leftover from a version that died mid-run")
+
+        fixture = tmp_path / "src_episode.tsv.gz"
+        _write_gzip_tsv(
+            fixture,
+            [
+                ["tconst", "parentTconst", "seasonNumber", "episodeNumber"],
+                ["tt0000001", "tt0100001", "1", "1"],
+            ],
+        )
+        requests = MagicMock()
+        requests.get_stream.side_effect = _stub_get_stream({"episode": fixture})
+        imdb = IMDb(requests=requests, cache=None, default_dir=str(tmp_path))
+
+        with imdb._interface_rows("episode") as (rows, _progress):
+            # Removed as soon as the interface starts, before download even begins.
+            assert not tsv_path.exists()
+            list(rows)
+            # Still absent after fully consuming the stream -- nothing wrote it back.
+            assert not tsv_path.exists()
+
+        assert not tsv_path.exists()
+        assert not (tmp_path / "title.episode.tsv.gz").exists()
+
+    def test_gz_cleanup_runs_even_when_consumer_raises(self, tmp_path):
+        """Cleanup of the downloaded .tsv.gz lives in a finally block, so it
+        must run even when the code consuming the rows raises.
+        """
+        fixture = tmp_path / "src_ratings.tsv.gz"
+        _write_gzip_tsv(
+            fixture,
+            [
+                ["tconst", "averageRating", "numVotes"],
+                ["tt0000001", "5.6", "1645"],
+            ],
+        )
+        requests = MagicMock()
+        requests.get_stream.side_effect = _stub_get_stream({"ratings": fixture})
+        imdb = IMDb(requests=requests, cache=None, default_dir=str(tmp_path))
+
+        with pytest.raises(RuntimeError, match="boom"):
+            with imdb._interface_rows("ratings") as (rows, _progress):
+                raise RuntimeError("boom")
+
+        assert not (tmp_path / "title.ratings.tsv.gz").exists()
+
+
+# ---------------------------------------------------------------------------
+# prefetch() and the cache-backed get_rating/get_genres/get_episode_rating
+# path (modules/cache.py's imdb_bulk_ratings/imdb_bulk_genres/imdb_bulk_episodes
+# tables).
+#
+# Real (SQLite, tmp_path-backed) Cache instances are used throughout -- see
+# tests/test_cache.py, which does the same rather than mocking the cache layer.
+# Network access is stubbed the same way as TestInterfaceStreaming above:
+# requests.get_stream copies a local gzipped-TSV fixture, never touching the network.
+# ---------------------------------------------------------------------------
+
+
+def make_cache(tmp_path, expiration=30):
+    """Build a real SQLite-backed Cache in tmp_path.
+
+    modules/cache.py does ``logger = util.logger`` at import time -- a separate
+    binding from modules.util.logger, same as modules/imdb.py (see the note at the
+    top of this file's docstring / the class-level _mock_logger fixtures below) -- so
+    conftest's autouse patch_util_logger fixture never reaches it. Patch
+    modules.cache.logger directly, matching tests/test_cache.py's own make_cache.
+    """
+    from modules import cache as cache_module
+    from modules.cache import Cache
+
+    cache_module.logger = FakeLogger()
+    return Cache(config_path=str(tmp_path / "config.yml"), expiration=expiration)
+
+
+RATINGS_ROWS = [
+    ["tconst", "averageRating", "numVotes"],
+    ["tt1000001", "8.1", "500"],
+    ["tt1000002", "7.9", "450"],
+    ["tt1000003", "8.4", "600"],
+]
+BASICS_ROWS = [
+    ["tconst", "titleType", "primaryTitle", "originalTitle", "isAdult", "startYear", "endYear", "runtimeMinutes", "genres"],
+    ["tt1000001", "movie", "A", "A", "0", "1990", "\\N", "90", "Action,Comedy"],
+    ["tt1000002", "movie", "B", "B", "0", "1991", "\\N", "95", "Comedy,Drama"],
+]
+EPISODE_ROWS = [
+    ["tconst", "parentTconst", "seasonNumber", "episodeNumber"],
+    ["tt1000001", "tt0100001", "1", "1"],
+    ["tt1000002", "tt0100001", "1", "2"],
+    ["tt1000003", "tt0100001", "2", "1"],
+    # Absent from ratings entirely -- both paths must skip it, not KeyError.
+    ["tt2000001", "tt0200001", "1", "1"],
+]
+
+
+def _write_bulk_fixtures(tmp_path):
+    fixtures = {
+        "ratings": tmp_path / "src_ratings.tsv.gz",
+        "basics": tmp_path / "src_basics.tsv.gz",
+        "episode": tmp_path / "src_episode.tsv.gz",
+    }
+    _write_gzip_tsv(fixtures["ratings"], RATINGS_ROWS)
+    _write_gzip_tsv(fixtures["basics"], BASICS_ROWS)
+    _write_gzip_tsv(fixtures["episode"], EPISODE_ROWS)
+    return fixtures
+
+
+class TestPrefetchCacheBacked:
+
+    @pytest.fixture(autouse=True)
+    def _mock_logger(self, monkeypatch):
+        monkeypatch.setattr("modules.imdb.logger", FakeLogger())
+
+    def test_warm_fresh_cache_performs_zero_downloads(self, tmp_path):
+        """Acceptance criterion: 'with a warm cache, a run performs zero IMDb dataset
+        downloads.' Seed the bulk tables and mark them fresh directly -- as if an
+        earlier prefetch() already ran on a previous run -- then prove prefetch()
+        never touches requests.get_stream at all."""
+        cache = make_cache(tmp_path)
+        cache.populate_imdb_bulk("ratings", iter([("tt1000001", "8.1")]))
+        cache.update_imdb_bulk_state("ratings", 1)
+        cache.populate_imdb_bulk("basics", iter([("tt1000001", "Action,Comedy")]))
+        cache.update_imdb_bulk_state("basics", 1)
+        cache.populate_imdb_bulk("episode", iter([("tt0100001", "1", "1", "8.1")]))
+        cache.update_imdb_bulk_state("episode", 1)
+
+        requests = MagicMock()
+        imdb = IMDb(requests=requests, cache=cache, default_dir=str(tmp_path))
+
+        imdb.prefetch(["tt1000001"], parent_ids=["tt0100001"])
+
+        requests.get_stream.assert_not_called()
+        assert imdb.get_rating("tt1000001") == "8.1"
+        assert imdb.get_genres("tt1000001") == ["Action", "Comedy"]
+        assert imdb.get_episode_rating("tt0100001", 1, 1) == "8.1"
+        requests.get_stream.assert_not_called()
+
+    def test_stale_cache_repopulates_then_serves_from_cache(self, tmp_path):
+        """A stale (here: absent) cache triggers exactly one download per interface
+        (ratings, basics, episode); a later prefetch() against the now-warm cache must
+        not download again."""
+        fixtures = _write_bulk_fixtures(tmp_path)
+        cache = make_cache(tmp_path)
+        requests = MagicMock()
+        requests.get_stream.side_effect = _stub_get_stream(fixtures)
+        imdb = IMDb(requests=requests, cache=cache, default_dir=str(tmp_path))
+
+        imdb.prefetch(["tt1000001"], parent_ids=["tt0100001"])
+
+        assert requests.get_stream.call_count == 3
+        assert imdb.get_rating("tt1000001") == "8.1"
+        assert imdb.get_genres("tt1000001") == ["Action", "Comedy"]
+        assert imdb.get_episode_rating("tt0100001", 1, 1) == "8.1"
+        assert imdb.get_episode_rating("tt0100001", 1, 2) == "7.9"
+
+        _loaded_at, _row_count, expired = cache.query_imdb_bulk_state("ratings", 1)
+        assert expired is False
+
+        # A second IMDb instance sharing the same now-warm cache must not download again.
+        requests2 = MagicMock()
+        imdb2 = IMDb(requests=requests2, cache=cache, default_dir=str(tmp_path))
+        imdb2.prefetch(["tt1000002"], parent_ids=["tt0100001"])
+        requests2.get_stream.assert_not_called()
+        assert imdb2.get_rating("tt1000002") == "7.9"
+
+    def test_genuinely_stale_cache_repopulates(self, tmp_path):
+        """Distinct from the absent-state case above: a bulk table that already has a
+        row in imdb_bulk_state, but one older than imdb_interface_expiration, must also
+        be treated as needing repopulation (query_imdb_bulk_state's `expired is True`
+        branch, not just `expired is None`)."""
+        cache = make_cache(tmp_path)
+        cache.populate_imdb_bulk("ratings", iter([("tt1000001", "1.0")]))  # stale value
+        cache.update_imdb_bulk_state("ratings", 1)
+        stale = (datetime.now() - timedelta(days=5)).strftime("%Y-%m-%d")
+        with sqlite3.connect(cache.cache_path) as connection:
+            connection.execute("UPDATE imdb_bulk_state SET loaded_at = ? WHERE interface = ?", (stale, "ratings"))
+
+        fixtures = _write_bulk_fixtures(tmp_path)
+        requests = MagicMock()
+        requests.get_stream.side_effect = _stub_get_stream(fixtures)
+        imdb = IMDb(requests=requests, cache=cache, default_dir=str(tmp_path))
+
+        rating = imdb.get_rating("tt1000001")
+
+        assert requests.get_stream.call_count == 1
+        assert rating == "8.1"  # the fresh fixture value, not the stale "1.0"
+
+    def test_cache_path_matches_phase1_in_memory_path(self, tmp_path):
+        """get_rating/get_genres/get_episode_rating must return identical values from
+        the cache-backed path and the Phase 1 fully-in-memory path, for the same rows
+        -- including the ids that both paths must skip (missing rating, missing id)."""
+        fixtures = _write_bulk_fixtures(tmp_path)
+
+        requests_phase1 = MagicMock()
+        requests_phase1.get_stream.side_effect = _stub_get_stream(fixtures)
+        phase1 = IMDb(requests=requests_phase1, cache=None, default_dir=str(tmp_path))
+
+        cache = make_cache(tmp_path)
+        requests_cached = MagicMock()
+        requests_cached.get_stream.side_effect = _stub_get_stream(fixtures)
+        cached = IMDb(requests=requests_cached, cache=cache, default_dir=str(tmp_path))
+        cached.prefetch(["tt1000001", "tt1000002", "tt1000003"], parent_ids=["tt0100001", "tt0200001"])
+
+        for imdb_id in ["tt1000001", "tt1000002", "tt1000003", "tt9999999"]:
+            assert cached.get_rating(imdb_id) == phase1.get_rating(imdb_id)
+            assert cached.get_genres(imdb_id) == phase1.get_genres(imdb_id)
+        for parent_id, season, episode in [("tt0100001", 1, 1), ("tt0100001", 1, 2), ("tt0100001", 2, 1), ("tt0200001", 1, 1)]:
+            assert cached.get_episode_rating(parent_id, season, episode) == phase1.get_episode_rating(parent_id, season, episode)
+        # Spot-check at least one of these is a real value, not just None == None.
+        assert cached.get_episode_rating("tt0100001", 1, 1) == "8.1"
+        assert cached.get_episode_rating("tt0200001", 1, 1) is None
+
+    def test_cache_none_getters_match_phase1_behaviour(self, tmp_path):
+        """With cache=None, get_rating/get_genres/get_episode_rating must fall back to
+        the pre-cache in-memory implementation and behave exactly like it -- no crash,
+        correct values, nothing silently skipped."""
+        fixtures = _write_bulk_fixtures(tmp_path)
+        requests = MagicMock()
+        requests.get_stream.side_effect = _stub_get_stream(fixtures)
+        imdb = IMDb(requests=requests, cache=None, default_dir=str(tmp_path))
+
+        imdb.prefetch(["tt1000001"], parent_ids=["tt0100001"])
+
+        assert imdb.get_rating("tt1000001") == "8.1"
+        assert imdb.get_rating("tt9999999") is None
+        assert imdb.get_genres("tt1000001") == ["Action", "Comedy"]
+        assert imdb.get_genres("tt9999999") == []
+        assert imdb.get_episode_rating("tt0100001", 1, 1) == "8.1"
+        assert imdb.get_episode_rating("tt0100001", 9, 9) is None
+
+    def test_getter_called_without_prefetch_still_correct(self, tmp_path):
+        """A caller that skips prefetch() entirely -- e.g. operations.py's per-item
+        loop -- must still get correct answers: slower (a miss populates the cache on
+        demand), but correct."""
+        fixtures = _write_bulk_fixtures(tmp_path)
+        cache = make_cache(tmp_path)
+        requests = MagicMock()
+        requests.get_stream.side_effect = _stub_get_stream(fixtures)
+        imdb = IMDb(requests=requests, cache=cache, default_dir=str(tmp_path))
+
+        assert imdb.get_rating("tt1000001") == "8.1"
+        assert imdb.get_genres("tt1000001") == ["Action", "Comedy"]
+        assert imdb.get_episode_rating("tt0100001", 1, 1) == "8.1"
+        assert requests.get_stream.call_count == 3

@@ -3833,9 +3833,16 @@ class CollectionBuilder:
                         continue
                     if not isinstance(rating_keys, list):
                         rating_keys = [rating_keys]
-                    for rk in rating_keys:
-                        if self._rating_key_is_ignored(rk):
-                            continue
+                    active_keys = [rk for rk in rating_keys if not self._rating_key_is_ignored(rk)]
+                    if len(active_keys) > 1:
+                        # Warm the cache for this ID's rating keys in one batched request
+                        # instead of leaving each fetch_item() call below to hit the network
+                        # individually. This is purely a cache-warming call: fetch_item()
+                        # still runs unchanged for every key, in the same order, so a miss
+                        # here (or a key Plex doesn't return) just falls through to its
+                        # existing single-key fetch path.
+                        self.library.fetch_items(active_keys)
+                    for rk in active_keys:
                         try:
                             item = self.library.fetch_item(rk)
                             if self.playlist and isinstance(item, Show):

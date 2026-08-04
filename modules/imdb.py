@@ -4,7 +4,7 @@ import json
 import math
 import os
 import re
-import shutil
+from contextlib import contextmanager
 from typing import Literal, overload
 
 from modules import util
@@ -476,13 +476,27 @@ list_url = f"{base_url}/list/ls"
 
 
 class IMDb:
-    def __init__(self, requests, cache, default_dir):
+    def __init__(self, requests, cache, default_dir, imdb_interface_expiration=1):
         self.requests = requests
         self.cache = cache
         self.default_dir = default_dir
+        # Freshness window (days) for the cache-backed title.ratings/basics/episode bulk
+        # tables. Deliberately separate from the general cache_expiration (often 30-60+
+        # days): IMDb republishes these datasets daily, so reusing the general expiration
+        # would let ratings go stale for weeks. Not currently user-configurable -
+        # config.py's IMDb(...) call site passes no value, so this default of 1 is what's
+        # in effect for every install today.
+        self.imdb_interface_expiration = imdb_interface_expiration
         self._ratings = None
         self._genres = None
         self._episode_ratings = None
+        # Small in-memory subsets populated by prefetch() - only the ids a caller actually
+        # asked for, not the full bulk tables. get_rating/get_genres/get_episode_rating read
+        # these first and fall back to a direct (still cache-backed) lookup on a miss, so
+        # calling prefetch() first is an optimization, not a correctness requirement.
+        self._prefetched_ratings = {}
+        self._prefetched_genres = {}
+        self._prefetched_episodes = {}
         self._git_events = {}
         self._git_events_validation = None
         self._web_events = {}
@@ -925,42 +939,53 @@ class IMDb:
         else:
             raise Failed(f"IMDb Error: Method {method} not supported")
 
+    @contextmanager
+    def _interface_rows(self, interface):
+        """Download title.<interface>.tsv.gz and yield a csv reader over its rows.
+
+        Reads rows straight out of the gzip stream, so the ~1 GB intermediate .tsv
+        the previous implementation wrote and immediately deleted is never created.
+        The reader is lazy: callers that only fold rows into a lookup table never
+        hold the full row set in memory. Also yields a progress callable returning
+        the fraction of the compressed file consumed so far, so callers can report
+        progress without knowing the row count up front.
+        """
+        gz = os.path.join(self.default_dir, f"title.{interface}.tsv.gz")
+        tsv = os.path.join(self.default_dir, f"title.{interface}.tsv")
+
+        # The streaming reader below no longer writes a decompressed .tsv, but earlier
+        # Kometa versions did (and left it behind ~1 GB at a time if the run died
+        # mid-stream) -- so any upgrading user still has one on disk that nothing else
+        # will ever remove. Clean it up here rather than leave it orphaned forever.
+        for stale in (gz, tsv):
+            if os.path.exists(stale):
+                os.remove(stale)
+
+        self.requests.get_stream(f"https://datasets.imdbws.com/title.{interface}.tsv.gz", gz, "IMDb Interface")
+
+        try:
+            total = os.path.getsize(gz)
+            with open(gz, "rb") as raw:
+                with gzip.open(raw, "rt", encoding="utf-8", newline="") as t:
+                    yield csv.reader(t, delimiter="\t"), (lambda: raw.tell() / total if total else 0.0)
+        finally:
+            if os.path.exists(gz):
+                os.remove(gz)
+
     @overload
     def _interface(self, interface: Literal["ratings"]) -> dict[str, str]: ...
     @overload
     def _interface(self, interface: Literal["basics"]) -> dict[str, list[str]]: ...
-    @overload
-    def _interface(self, interface: Literal["episode"]) -> list[list[str]]: ...
 
     def _interface(self, interface):
-        gz = os.path.join(self.default_dir, f"title.{interface}.tsv.gz")
-        tsv = os.path.join(self.default_dir, f"title.{interface}.tsv")
-
-        if os.path.exists(gz):
-            os.remove(gz)
-        if os.path.exists(tsv):
-            os.remove(tsv)
-
-        self.requests.get_stream(f"https://datasets.imdbws.com/title.{interface}.tsv.gz", gz, "IMDb Interface")
-
-        with open(tsv, "wb") as f_out:
-            with gzip.open(gz, "rb") as f_in:
-                shutil.copyfileobj(f_in, f_out)
-
-        with open(tsv, "r", encoding="utf-8") as t:
+        with self._interface_rows(interface) as (rows, _progress):
             if interface == "ratings":
-                data = {line[0]: line[1] for line in csv.reader(t, delimiter="\t")}
-            elif interface == "basics":
-                data = {line[0]: str(line[-1]).split(",") for line in csv.reader(t, delimiter="\t") if str(line[-1]) != "\\N"}
-            else:
-                data = [line for line in csv.reader(t, delimiter="\t")]
-
-        if os.path.exists(gz):
-            os.remove(gz)
-        if os.path.exists(tsv):
-            os.remove(tsv)
-
-        return data
+                return {line[0]: line[1] for line in rows}
+            # title.basics is ~12M rows whose genres come from only ~29 distinct values,
+            # and str.split allocates a fresh str per genre per row. Pooling them so every
+            # row shares one str object per distinct genre cuts this table by about a third.
+            genre_pool: dict[str, str] = {}
+            return {line[0]: [genre_pool.setdefault(g, g) for g in str(line[-1]).split(",")] for line in rows if str(line[-1]) != "\\N"}
 
     @property
     def ratings(self):
@@ -979,31 +1004,176 @@ class IMDb:
         if self._episode_ratings is None:
             self._episode_ratings = {}
             logger.info("Processing IMDb rating for episodes. This may take a while...")
-            all_eps = self._interface("episode")
-            for i, (imdb_id, parent_id, season_num, episode_num) in enumerate(all_eps):
-                if imdb_id not in self.ratings:
-                    continue
-                if parent_id not in self._episode_ratings:
-                    self._episode_ratings[parent_id] = {}
-                if season_num not in self._episode_ratings[parent_id]:
-                    self._episode_ratings[parent_id][season_num] = {}
-                self._episode_ratings[parent_id][season_num][episode_num] = self.ratings[imdb_id]
-                logger.ghost(f"Processing IMDb rating for episodes: {i / len(all_eps) * 100:6.2f}%")
+            ratings = self.ratings
+            with self._interface_rows("episode") as (rows, progress):
+                for i, (imdb_id, parent_id, season_num, episode_num) in enumerate(rows, 1):
+                    if i % 100000 == 0:
+                        logger.ghost(f"Processing IMDb rating for episodes: {progress() * 100:6.2f}%")
+                    if imdb_id not in ratings:
+                        continue
+                    if parent_id not in self._episode_ratings:
+                        self._episode_ratings[parent_id] = {}
+                    if season_num not in self._episode_ratings[parent_id]:
+                        self._episode_ratings[parent_id][season_num] = {}
+                    self._episode_ratings[parent_id][season_num][episode_num] = ratings[imdb_id]
             logger.exorcise()
         return self._episode_ratings
 
+    # ------------------------------------------------------------------
+    # Cache-backed bulk interfaces (Phase 2).
+    #
+    # ratings/genres/episode_ratings above hold the *entire* title.ratings /
+    # title.basics / title.episode datasets in memory for the life of the run - fine
+    # when there is no cache (see prefetch() below), but wasteful when there is one:
+    # a single run typically only needs a few thousand ids out of ~12M rows. With a
+    # cache, the bulk datasets instead live on disk in Cache.imdb_bulk_* tables
+    # (modules/cache.py), refreshed at most once every imdb_interface_expiration days,
+    # and prefetch() below loads only the ids a caller asks for into the small
+    # _prefetched_* dicts the getters read from.
+    # ------------------------------------------------------------------
+
+    def prefetch(self, imdb_ids, parent_ids=None):
+        """Make `get_rating`/`get_genres` ready for `imdb_ids` and `get_episode_rating`
+        ready for `parent_ids` (show-level IMDb ids), with as little work as possible.
+
+        With a cache: ensures title.ratings/title.basics/title.episode are populated
+        and within imdb_interface_expiration (re-populating via `_interface_rows` -
+        the Phase 1 streaming reader - only if stale or missing), then batch-loads just
+        the requested ids into `_prefetched_ratings`/`_prefetched_genres`/
+        `_prefetched_episodes`. A warm, fresh cache does zero downloads here.
+
+        Without a cache (`cache: false`): there is nowhere to put a small subset, so
+        this instead warms the same full in-memory dicts the pre-cache implementation
+        always built - calling prefetch() first saves nothing in that mode, but it must
+        not crash and must not silently skip ratings, so it is harmless and correct to
+        call it anyway.
+
+        Safe to call more than once (e.g. once per library) - results accumulate in
+        `_prefetched_ratings`/`_prefetched_genres`/`_prefetched_episodes`. Each call
+        re-queries the cache (or, without a cache, re-derives the full in-memory dicts,
+        which are memoized after the first call) for the *entire* `imdb_ids`/`parent_ids`
+        list passed in, not just ids left uncovered by a prior call - it does not track
+        which ids were already prefetched.
+        """
+        imdb_ids = list(dict.fromkeys(i for i in (imdb_ids or []) if i))
+        parent_ids = list(dict.fromkeys(i for i in (parent_ids or []) if i))
+        if not imdb_ids and not parent_ids:
+            return
+        if self.cache is None:
+            if imdb_ids:
+                _ = self.ratings
+                _ = self.genres
+            if parent_ids:
+                _ = self.episode_ratings
+            return
+        if imdb_ids:
+            self._ensure_bulk_fresh("ratings")
+            self._ensure_bulk_fresh("basics")
+            self._prefetched_ratings.update(self.cache.query_imdb_bulk_ratings(imdb_ids))
+            self._prefetched_genres.update(self.cache.query_imdb_bulk_genres(imdb_ids))
+        if parent_ids:
+            self._ensure_bulk_fresh("episode")
+            self._prefetched_episodes.update(self.cache.query_imdb_bulk_episodes(parent_ids))
+
+    def _ensure_bulk_fresh(self, interface):
+        """(Re)populate the cache's imdb_bulk_<interface> table if it is missing or older
+        than imdb_interface_expiration days; a no-op if it is already fresh. Only called
+        when self.cache is set."""
+        _loaded_at, _row_count, expired = self.cache.query_imdb_bulk_state(interface, self.imdb_interface_expiration)
+        if expired is False:
+            return
+        if interface == "ratings":
+            self._populate_ratings_bulk()
+        elif interface == "basics":
+            self._populate_genres_bulk()
+        elif interface == "episode":
+            # The episode table stores the *joined* rating per (parent, season, episode),
+            # not the episode's own imdb_id, so ratings must be fresh before the join runs.
+            self._ensure_bulk_fresh("ratings")
+            self._populate_episode_bulk()
+        else:
+            raise ValueError(f"IMDb Error: unknown bulk interface: {interface!r}")
+
+    def _populate_ratings_bulk(self):
+        with self._interface_rows("ratings") as (rows, _progress):
+            counted = {"n": 0}
+
+            def joined_rows():
+                for line in rows:
+                    counted["n"] += 1
+                    yield line[0], line[1]
+
+            self.cache.populate_imdb_bulk("ratings", joined_rows())
+        self.cache.update_imdb_bulk_state("ratings", counted["n"])
+
+    def _populate_genres_bulk(self):
+        with self._interface_rows("basics") as (rows, _progress):
+            counted = {"n": 0}
+
+            def joined_rows():
+                for line in rows:
+                    genres = str(line[-1])
+                    if genres == "\\N":
+                        continue
+                    counted["n"] += 1
+                    yield line[0], genres
+
+            self.cache.populate_imdb_bulk("basics", joined_rows())
+        self.cache.update_imdb_bulk_state("basics", counted["n"])
+
+    def _populate_episode_bulk(self):
+        # The rating join against imdb_bulk_ratings happens entirely in SQL inside
+        # cache.populate_imdb_bulk_episodes - title.ratings.tsv's ~1.7M rows never enter
+        # a Python dict here. This method only streams title.episode.tsv's own raw rows
+        # (imdb_id is the *episode's* tconst) through, unfiltered; the join in SQLite is
+        # what decides which rows have a rating and are therefore kept.
+        logger.info("Processing IMDb rating for episodes. This may take a while...")
+        with self._interface_rows("episode") as (rows, progress):
+
+            def raw_rows():
+                for i, row in enumerate(rows, 1):
+                    if i % 100000 == 0:
+                        logger.ghost(f"Processing IMDb rating for episodes: {progress() * 100:6.2f}%")
+                    yield row
+
+            row_count = self.cache.populate_imdb_bulk_episodes(raw_rows())
+        logger.exorcise()
+        self.cache.update_imdb_bulk_state("episode", row_count)
+
     def get_rating(self, imdb_id):
-        return self.ratings[imdb_id] if imdb_id in self.ratings else None
+        if imdb_id in self._prefetched_ratings:
+            return self._prefetched_ratings[imdb_id]
+        if self.cache is None:
+            return self.ratings[imdb_id] if imdb_id in self.ratings else None
+        self._ensure_bulk_fresh("ratings")
+        rating = self.cache.query_imdb_bulk_ratings([imdb_id]).get(imdb_id)
+        self._prefetched_ratings[imdb_id] = rating
+        return rating
 
     def get_genres(self, imdb_id):
-        return self.genres[imdb_id] if imdb_id in self.genres else []
+        if imdb_id in self._prefetched_genres:
+            return self._prefetched_genres[imdb_id]
+        if self.cache is None:
+            return self.genres[imdb_id] if imdb_id in self.genres else []
+        self._ensure_bulk_fresh("basics")
+        genres = self.cache.query_imdb_bulk_genres([imdb_id]).get(imdb_id, [])
+        self._prefetched_genres[imdb_id] = genres
+        return genres
 
     def get_episode_rating(self, imdb_id, season_num, episode_num):
         season_num = str(season_num)
         episode_num = str(episode_num)
-        if imdb_id not in self.episode_ratings or season_num not in self.episode_ratings[imdb_id] or episode_num not in self.episode_ratings[imdb_id][season_num]:
+        if imdb_id in self._prefetched_episodes:
+            seasons = self._prefetched_episodes[imdb_id]
+        elif self.cache is None:
+            seasons = self.episode_ratings.get(imdb_id)
+        else:
+            self._ensure_bulk_fresh("episode")
+            seasons = self.cache.query_imdb_bulk_episodes([imdb_id]).get(imdb_id, {})
+            self._prefetched_episodes[imdb_id] = seasons
+        if not seasons or season_num not in seasons or episode_num not in seasons[season_num]:
             return None
-        return self.episode_ratings[imdb_id][season_num][episode_num]
+        return seasons[season_num][episode_num]
 
     def item_filter(self, imdb_info, filter_attr, modifier, filter_final, filter_data):
         if filter_attr == "imdb_keyword":

@@ -26,6 +26,7 @@ from modules.util import Failed, LimitReached, MappingConvertError, OverlayError
 logger = util.logger
 
 PLEX_RETRY = retry(stop=stop_after_attempt(6), wait=wait_fixed(10), retry=retry_if_not_exception_type((BadRequest, NotFound, Unauthorized, Failed)), reraise=True)
+FETCH_ITEMS_CHUNK_SIZE = 100
 SAVE_MULTI_EDITS_RETRY_DELAYS = (2, 5)
 SAVE_MULTI_EDITS_RETRY_WAIT = wait_chain(*[wait_fixed(delay) for delay in SAVE_MULTI_EDITS_RETRY_DELAYS])
 
@@ -802,6 +803,7 @@ class Plex(Library):
             self.session = self.config.Requests.create_session()
         self.token = self.plex["token"]
         self.timeout = self.plex["timeout"]
+        self.container_size = self.plex["container_size"]
         logger.secret(self.url)
         logger.secret(self.token)
         try:
@@ -943,6 +945,75 @@ class Plex(Library):
     def fetchItems(self, uri_args):
         return self.Plex.fetchItems(f"/library/sections/{self.Plex.key}/all{'' if uri_args is None else uri_args}")
 
+    @PLEX_RETRY
+    def fetchItemsByKeys(self, rating_keys):
+        return self.PlexServer.fetchItems(rating_keys)
+
+    def fetch_items(self, rating_keys):
+        """Batch-fetch multiple rating keys, chunked at ``FETCH_ITEMS_CHUNK_SIZE`` per request.
+
+        This is the multi-key counterpart to ``fetch_item``: plexapi translates a list of
+        ints into a single ``/library/metadata/1,2,3`` request (see ``fetchItemsByKeys``),
+        so a large batch of cold rating keys costs a handful of requests instead of one
+        request per key.
+
+        Keys already present in ``cached_items`` are skipped -- they are not re-requested.
+        Every item Plex returns is seeded into ``cached_items`` at listing weight
+        (``is_full=False``), following the same convention as ``get_all()``: never
+        downgrade an entry that has already been fully reloaded (``is_full=True``).
+
+        Plex omits unknown/deleted rating keys from the response instead of erroring, so
+        a chunk containing a stale key still returns every item that does exist. If an
+        entire chunk request fails with ``BadRequest``/``NotFound`` (e.g. every key in
+        that chunk is gone), that chunk is treated the same way -- skipped, not fatal --
+        and the remaining chunks still run.
+
+        Returns every found item (already-cached and newly-fetched) for the requested
+        rating keys, in no guaranteed order; keys that don't correspond to a real item
+        are simply absent from the result, mirroring how ``fetch_item`` raises only for
+        the single key it was asked for. Callers that need items in request order or by
+        key should still resolve each key through ``fetch_item``/``cached_items`` after
+        calling this -- it exists to warm the cache, not to replace per-item lookups.
+        """
+        keys = []
+        seen = set()
+        for rating_key in rating_keys:
+            key = int(rating_key)
+            if key not in seen:
+                seen.add(key)
+                keys.append(key)
+
+        found = []
+        to_fetch = []
+        for key in keys:
+            cached = self.cached_items.get(key)
+            if cached is not None:
+                found.append(cached[0])
+            else:
+                to_fetch.append(key)
+
+        for i in range(0, len(to_fetch), FETCH_ITEMS_CHUNK_SIZE):
+            chunk = to_fetch[i : i + FETCH_ITEMS_CHUNK_SIZE]
+            try:
+                results = self.fetchItemsByKeys(chunk)
+            except (BadRequest, NotFound) as e:
+                logger.trace(e)
+                continue
+            for item in results:
+                # Under the current single-threaded flow this recheck is unreachable --
+                # every key here came from `to_fetch`, which the loop above already
+                # filtered to exclude anything in `cached_items`, so `cached` is always
+                # None at this point. Kept anyway, purely defensive: it mirrors
+                # get_all()'s identical never-downgrade guard so this stays correct if
+                # a future change ever calls fetchItemsByKeys()/seeds here without going
+                # through that pre-filter first.
+                cached = self.cached_items.get(item.ratingKey)
+                if cached is None or not cached[1]:
+                    self.cached_items[item.ratingKey] = (item, False)
+                found.append(item)
+
+        return found
+
     def get_all(self, builder_level=None, load=False):
         cache_top_level = builder_level in [None, "show", "artist", "movie"]
         if load and cache_top_level:
@@ -955,7 +1026,7 @@ class Plex(Library):
         logger.info(f"Loading All {builder_level.capitalize()}s from Library: {self.name}")
         key = f"/library/sections/{self.Plex.key}/all?includeGuids=1&type={utils.searchType(builder_type)}"
         container_start = 0
-        container_size: int = plexapi.X_PLEX_CONTAINER_SIZE  # type: ignore[assignment]
+        container_size: int = self.container_size
         results = []
         total_size = 1
         while total_size > len(results) and container_start <= total_size:
@@ -967,6 +1038,14 @@ class Plex(Library):
             if librarySectionID:
                 for item in subresults:
                     item.librarySectionID = librarySectionID  # type: ignore[union-attr]
+
+            for item in subresults:
+                # Seed cached_items at listing weight so fetch_item/reload can reuse
+                # this object instead of issuing a redundant per-item fetchItem call.
+                # Never downgrade an item that's already been fully reloaded (True).
+                cached = self.cached_items.get(item.ratingKey)
+                if cached is None or not cached[1]:
+                    self.cached_items[item.ratingKey] = (item, False)
 
             results.extend(subresults)
             container_start += container_size
@@ -2535,16 +2614,59 @@ class Plex(Library):
 
         return map_key, attrs
 
+    def _parent_title_sort(self, parent_rating_key, fetch_parent):
+        """Resolve a Season/Episode/Album's parent (Show/Artist) ``titleSort`` for sort-key use.
+
+        Checks ``cached_items`` first so a show/artist already seeded by ``get_all()``
+        -- or by a prior call here -- isn't re-fetched over the network for every
+        child. A cached entry is trusted only if its ``titleSort`` is non-empty:
+        cached parents can be listing-shape objects (``is_full=False``), and while
+        plexapi's ``Video``/``Audio._loadData`` always falls back ``titleSort`` to
+        ``title`` when the XML omits it (so listing-shape objects are normally fine),
+        an explicit empty string wouldn't hit that fallback and would silently produce
+        the wrong sort order instead of erroring -- worse than the extra request.
+
+        Falls back to ``fetch_parent()`` (``.show()``/``.artist()``, a network call) on
+        a cache miss or an unusable cached value, exactly as the unconditional call this
+        replaces did, then seeds the parent back into ``cached_items`` as not-full
+        (``is_full=False``, never downgrading an already-full entry). ``is_full=True`` is
+        reserved for objects that went through ``item_reload()`` -- which requests with
+        every ``include*`` disabled and sets ``item._autoReload = False`` -- and
+        ``fetch_parent()`` does neither, so marking it full here would let plexapi issue
+        hidden reloads on later attribute access. Seeding as not-full still means later
+        calls for the same parent resolve from ``cached_items`` without a repeat network
+        fetch; it just leaves the cheap ``item_reload()`` for whichever consumer needs the
+        parent's full attribute set next, same as any other listing-shape object.
+        """
+        if parent_rating_key is not None:
+            cached = self.cached_items.get(parent_rating_key)
+            if cached is not None:
+                title_sort = getattr(cached[0], "titleSort", None)
+                if title_sort:
+                    return title_sort
+        parent = fetch_parent()
+        if parent_rating_key is not None:
+            cached = self.cached_items.get(parent_rating_key)
+            if cached is None or not cached[1]:
+                self.cached_items[parent_rating_key] = (parent, False)
+        return parent.titleSort
+
     def get_item_display_title(self, item_to_sort, sort=False):
         if isinstance(item_to_sort, Album):
-            artist = item_to_sort.artist()  # type: ignore[union-attr]
-            return f"{artist.titleSort if sort else item_to_sort.parentTitle} Album {item_to_sort.titleSort if sort else item_to_sort.title}"  # type: ignore[union-attr]
+            if not sort:
+                return f"{item_to_sort.parentTitle} Album {item_to_sort.title}"
+            artist_sort = self._parent_title_sort(item_to_sort.parentRatingKey, item_to_sort.artist)  # type: ignore[union-attr]
+            return f"{artist_sort} Album {item_to_sort.titleSort}"  # type: ignore[union-attr]
         elif isinstance(item_to_sort, Season):
-            show = item_to_sort.show()
-            return f"{show.titleSort if sort else item_to_sort.parentTitle} Season {item_to_sort.seasonNumber}"  # type: ignore[union-attr]
+            if not sort:
+                return f"{item_to_sort.parentTitle} Season {item_to_sort.seasonNumber}"  # type: ignore[union-attr]
+            show_sort = self._parent_title_sort(item_to_sort.parentRatingKey, item_to_sort.show)
+            return f"{show_sort} Season {item_to_sort.seasonNumber}"  # type: ignore[union-attr]
         elif isinstance(item_to_sort, Episode):
-            show = item_to_sort.show()
-            return f"{show.titleSort if sort else item_to_sort.grandparentTitle} {item_to_sort.seasonEpisode.upper()}"  # type: ignore[union-attr]
+            if not sort:
+                return f"{item_to_sort.grandparentTitle} {item_to_sort.seasonEpisode.upper()}"  # type: ignore[union-attr]
+            show_sort = self._parent_title_sort(item_to_sort.grandparentRatingKey, item_to_sort.show)
+            return f"{show_sort} {item_to_sort.seasonEpisode.upper()}"  # type: ignore[union-attr]
         else:
             return item_to_sort.titleSort if sort else item_to_sort.title
 

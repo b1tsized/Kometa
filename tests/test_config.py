@@ -524,6 +524,161 @@ class TestGeneralDefaults:
 
 
 # ═══════════════════════════════════════════════════════════════════════
+# plex.container_size
+# ═══════════════════════════════════════════════════════════════════════
+
+
+CONTAINER_SIZE_CONFIG = """
+settings:
+  cache: false
+libraries:
+  Movies:
+    collection_files: []
+tmdb:
+  apikey: fake
+plex:
+  url: http://localhost:32400
+  token: fake-plex-token{container_size_line}
+"""
+
+
+def _container_size_config(value=None):
+    line = "" if value is None else f"\n  container_size: {value}"
+    return CONTAINER_SIZE_CONFIG.format(container_size_line=line)
+
+
+class TestContainerSize:
+    def test_default_is_500_when_absent(self, tmp_path):
+        cf = make_config(tmp_path, config_yaml=_container_size_config())
+        assert cf.general["plex"]["container_size"] == 500
+
+    def test_explicit_in_range_value_is_honoured(self, tmp_path):
+        cf = make_config(tmp_path, config_yaml=_container_size_config(1000))
+        assert cf.general["plex"]["container_size"] == 1000
+
+    def test_minimum_boundary_value_is_honoured(self, tmp_path):
+        cf = make_config(tmp_path, config_yaml=_container_size_config(100))
+        assert cf.general["plex"]["container_size"] == 100
+
+    def test_maximum_boundary_value_is_honoured(self, tmp_path):
+        cf = make_config(tmp_path, config_yaml=_container_size_config(2000))
+        assert cf.general["plex"]["container_size"] == 2000
+
+    def test_below_minimum_raises_failed(self, tmp_path):
+        with pytest.raises(Failed, match="container_size"):
+            make_config(tmp_path, config_yaml=_container_size_config(99))
+
+    def test_above_maximum_raises_failed(self, tmp_path):
+        with pytest.raises(Failed, match="container_size"):
+            make_config(tmp_path, config_yaml=_container_size_config(2001))
+
+    def test_non_integer_string_raises_failed(self, tmp_path):
+        with pytest.raises(Failed, match="container_size"):
+            make_config(tmp_path, config_yaml=_container_size_config("fast"))
+
+    def test_float_value_raises_failed(self, tmp_path):
+        with pytest.raises(Failed, match="container_size"):
+            make_config(tmp_path, config_yaml=_container_size_config(500.5))
+
+    def test_per_library_override_is_passed_to_library(self, tmp_path, monkeypatch):
+        """The plex: block can be individually specified per library (see
+        config.yml.template's header comment and docs/config/plex.md); verify
+        container_size follows the same override rule as timeout/db_cache by
+        capturing the params dict handed to the Plex library constructor."""
+        captured_params = {}
+
+        def capture_plex(_config, params):
+            captured_params.update(params)
+            fake = MagicMock()
+            fake.collections = []
+            fake.collection_names = []
+            fake.collection_files = ["collections/test.yml"]
+            fake.metadata_files = []
+            fake.overlay_files = []
+            fake.library_operation = None
+            fake.images_files = []
+            fake.original_mapping_name = "Movies"
+            fake.scan_files = MagicMock()
+            return fake
+
+        monkeypatch.setattr(config_module, "Plex", capture_plex)
+
+        config = """
+settings:
+  cache: false
+libraries:
+  Movies:
+    collection_files: []
+    plex:
+      container_size: 750
+tmdb:
+  apikey: fake
+plex:
+  url: http://localhost:32400
+  token: fake-plex-token
+  container_size: 500
+"""
+        cf = make_config(tmp_path, config_yaml=config)
+        assert cf.general["plex"]["container_size"] == 500
+        assert captured_params["plex"]["container_size"] == 750
+
+    def test_per_library_falls_back_to_global_value(self, tmp_path, monkeypatch):
+        """A library with no plex.container_size of its own inherits the
+        global value, same as timeout/db_cache."""
+        captured_params = {}
+
+        def capture_plex(_config, params):
+            captured_params.update(params)
+            fake = MagicMock()
+            fake.collections = []
+            fake.collection_names = []
+            fake.collection_files = ["collections/test.yml"]
+            fake.metadata_files = []
+            fake.overlay_files = []
+            fake.library_operation = None
+            fake.images_files = []
+            fake.original_mapping_name = "Movies"
+            fake.scan_files = MagicMock()
+            return fake
+
+        monkeypatch.setattr(config_module, "Plex", capture_plex)
+
+        cf = make_config(tmp_path, config_yaml=_container_size_config(1200))
+        assert cf.general["plex"]["container_size"] == 1200
+        assert captured_params["plex"]["container_size"] == 1200
+
+    def test_per_library_out_of_range_does_not_crash_and_logs_clear_error(self, tmp_path, monkeypatch):
+        """A bad per-library container_size must not crash the whole run: it
+        skips only that library and logs a clear, specific config error --
+        mirroring how other invalid per-library plex.* settings are handled
+        by the library setup loop's own try/except (modules/config.py, the
+        "Plex Configuration" block around ConfigFile.__init__)."""
+        fake_logger = FakeLogger()
+        monkeypatch.setattr(config_module, "logger", fake_logger)
+
+        config = """
+settings:
+  cache: false
+libraries:
+  GoodLibrary:
+    collection_files: []
+  BadLibrary:
+    collection_files: []
+    plex:
+      container_size: 3000
+tmdb:
+  apikey: fake
+plex:
+  url: http://localhost:32400
+  token: fake-plex-token
+"""
+        cf = make_config(tmp_path, config_yaml=config)
+
+        assert len(cf.libraries) == 1
+        assert any("container_size" in msg for msg in fake_logger.error_messages)
+
+
+# ═══════════════════════════════════════════════════════════════════════
 # Edge cases
 # ═══════════════════════════════════════════════════════════════════════
 

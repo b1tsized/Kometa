@@ -11,7 +11,9 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from plexapi.audio import Album
 from plexapi.exceptions import BadRequest, NotFound
+from plexapi.video import Episode, Season
 from requests.exceptions import ConnectionError, ReadTimeout
 from tenacity import wait_none
 
@@ -55,6 +57,7 @@ def make_plex(**attrs) -> Plex:
     plex.Plex = attrs.pop("Plex", MagicMock())
     plex.session = attrs.pop("session", MagicMock())
     plex.timeout = attrs.pop("timeout", 30)
+    plex.container_size = attrs.pop("container_size", 500)
 
     # Apply any remaining overrides
     for key, value in attrs.items():
@@ -380,6 +383,435 @@ class TestFetchItem:
         with pytest.raises(util.Failed, match="not found"):
             plex.fetch_item(999)
 
+    def test_single_key_fetch_item_does_not_use_batch_path(self):
+        """fetch_item()'s single-key path must keep working unchanged -- it
+        should never route through fetch_items()/fetchItemsByKeys()."""
+        from plexapi.video import Movie
+
+        item = MagicMock(spec=Movie)
+        item.ratingKey = 999
+        plex = make_plex()
+        plex.fetchItem = MagicMock(return_value=item)
+        plex.fetchItemsByKeys = MagicMock()
+        plex.item_reload = MagicMock()
+
+        result = plex.fetch_item(999)
+
+        assert result is item
+        plex.fetchItemsByKeys.assert_not_called()
+        plex.fetchItem.assert_called_once_with(999)
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# fetch_items
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class TestFetchItems:
+    """fetch_items() is the multi-key counterpart to fetch_item(): it chunks a
+    list of rating keys into <=100-key requests (plexapi turns a list of ints
+    into one ``/library/metadata/1,2,3`` request), seeds cached_items for
+    whatever Plex returns following get_all()'s (item, False) / never-
+    downgrade convention, and tolerates Plex silently omitting unknown or
+    deleted keys from a chunk's response instead of erroring.
+    """
+
+    @staticmethod
+    def _echo_fetcher():
+        """A fetchItemsByKeys stand-in that returns one item per requested key."""
+        return MagicMock(side_effect=lambda chunk: [make_plex_item(rating_key=rk) for rk in chunk])
+
+    def test_cold_fetch_of_1000_keys_issues_about_10_requests(self):
+        plex = make_plex()
+        plex.fetchItemsByKeys = self._echo_fetcher()
+
+        keys = list(range(1, 1001))
+        result = plex.fetch_items(keys)
+
+        assert plex.fetchItemsByKeys.call_count == 10
+        for call in plex.fetchItemsByKeys.call_args_list:
+            assert len(call.args[0]) <= 100
+        assert len(result) == 1000
+        for rk in keys:
+            assert plex.cached_items[rk] == (plex.cached_items[rk][0], False)
+
+    def test_chunks_at_exactly_100_keys_per_request(self):
+        plex = make_plex()
+        plex.fetchItemsByKeys = self._echo_fetcher()
+
+        plex.fetch_items(list(range(1, 101)))
+        assert plex.fetchItemsByKeys.call_count == 1
+
+        plex.fetch_items(list(range(101, 202)))  # 101 more keys -> 2 more chunks
+        assert plex.fetchItemsByKeys.call_count == 1 + 2
+
+    def test_cached_keys_are_not_rerequested(self):
+        cached_item = make_plex_item(rating_key=10)
+        plex = make_plex(cached_items={10: (cached_item, False)})
+        plex.fetchItemsByKeys = self._echo_fetcher()
+
+        result = plex.fetch_items([10, 11])
+
+        plex.fetchItemsByKeys.assert_called_once_with([11])
+        assert cached_item in result
+
+    def test_all_keys_cached_skips_network_entirely(self):
+        cached_item = make_plex_item(rating_key=10)
+        plex = make_plex(cached_items={10: (cached_item, True)})
+        plex.fetchItemsByKeys = MagicMock()
+
+        result = plex.fetch_items([10])
+
+        plex.fetchItemsByKeys.assert_not_called()
+        assert result == [cached_item]
+
+    def test_missing_key_in_chunk_does_not_raise_and_returns_found_items(self):
+        """Plex silently omits an unknown/deleted rating key from the response
+        instead of erroring for the whole chunk -- verified against
+        plexapi.base.PlexObject.fetchItems, which just parses whatever the
+        server hands back with no per-key existence check."""
+        plex = make_plex()
+        found_item = make_plex_item(rating_key=20)
+        plex.fetchItemsByKeys = MagicMock(return_value=[found_item])
+
+        result = plex.fetch_items([20, 21])
+
+        assert result == [found_item]
+        assert 20 in plex.cached_items
+        assert 21 not in plex.cached_items
+
+    def test_chunk_raising_not_found_is_skipped_not_fatal(self):
+        from plexapi.exceptions import NotFound as PlexNotFound
+
+        plex = make_plex()
+        plex.fetchItemsByKeys = MagicMock(side_effect=PlexNotFound("gone"))
+
+        result = plex.fetch_items([30, 31])
+
+        assert result == []
+        assert plex.cached_items == {}
+
+    def test_seeded_entries_use_is_full_false(self):
+        plex = make_plex()
+        item = make_plex_item(rating_key=40)
+        plex.fetchItemsByKeys = MagicMock(return_value=[item])
+
+        plex.fetch_items([40])
+
+        assert plex.cached_items[40] == (item, False)
+
+    def test_does_not_downgrade_an_existing_full_entry(self):
+        full_item = make_plex_item(rating_key=50)
+        listing_item = make_plex_item(rating_key=50)
+        plex = make_plex()
+        plex.cached_items[50] = (full_item, True)
+        plex.fetchItemsByKeys = MagicMock(return_value=[listing_item])
+
+        result = plex.fetch_items([50])
+
+        # Key 50 is already cached, so it's filtered out before any network
+        # call is made -- it's never handed to fetchItemsByKeys in the first
+        # place, let alone downgraded.
+        plex.fetchItemsByKeys.assert_not_called()
+        assert plex.cached_items[50] == (full_item, True)
+        assert result == [full_item]
+
+    def test_duplicate_keys_in_request_are_deduplicated(self):
+        plex = make_plex()
+        plex.fetchItemsByKeys = self._echo_fetcher()
+
+        plex.fetch_items([70, 70, 70])
+
+        plex.fetchItemsByKeys.assert_called_once_with([70])
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# get_all
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class TestGetAll:
+    """get_all() must seed ``cached_items`` for every item it lists, at any
+    builder level, so a later fetch_item()/reload() reuses the listing
+    object instead of issuing a redundant per-item network fetch.  Seeded
+    entries must be ``is_full=False`` (they lack detail fields like labels
+    and collections that only a single-item GET returns) and must never
+    downgrade an entry that's already been fully reloaded.
+    """
+
+    @staticmethod
+    def _mock_listing(plex, items):
+        """Wire the paginated-query internals so get_all() returns ``items``
+        in a single page without touching a real Plex server."""
+        plex.Plex.key = "1"
+        plex.Plex._server.query = MagicMock(return_value=SimpleNamespace(attrib={"totalSize": str(len(items))}))
+        plex.Plex.findItems = MagicMock(return_value=items)
+
+    def test_sub_level_seeds_cached_items_as_not_full(self):
+        items = [make_plex_item(rating_key=rk, type="episode") for rk in (201, 202, 203)]
+        plex = make_plex(_all_items=[])
+        self._mock_listing(plex, items)
+
+        results = plex.get_all(builder_level="episode")
+
+        assert results == items
+        for item in items:
+            assert plex.cached_items[item.ratingKey] == (item, False)
+
+    def test_seeded_item_fetch_issues_no_network_call(self):
+        """Load-bearing: fetch_item() for a rating key seeded by get_all()
+        must not fall through to a network fetchItem call — that redundant
+        per-item request is exactly the one get_all()'s cached_items seeding
+        eliminates."""
+        item = make_plex_item(rating_key=301, type="episode")
+        plex = make_plex(_all_items=[])
+        self._mock_listing(plex, [item])
+        plex.get_all(builder_level="episode")
+
+        plex.fetchItem = MagicMock()
+        plex.item_reload = MagicMock()
+
+        result = plex.fetch_item(301)
+
+        assert result is item
+        plex.fetchItem.assert_not_called()
+
+    def test_full_entry_is_not_downgraded_by_a_later_listing(self):
+        full_item = make_plex_item(rating_key=401, type="episode")
+        listing_item = make_plex_item(rating_key=401, type="episode")
+        plex = make_plex(cached_items={401: (full_item, True)}, _all_items=[])
+        self._mock_listing(plex, [listing_item])
+
+        plex.get_all(builder_level="episode")
+
+        assert plex.cached_items[401] == (full_item, True)
+
+    def test_reload_force_true_refetches_seeded_item(self):
+        item = make_plex_item(rating_key=501, type="episode")
+        plex = make_plex(_all_items=[])
+        self._mock_listing(plex, [item])
+        plex.get_all(builder_level="episode")
+        assert plex.cached_items[501] == (item, False)
+
+        plex.item_reload = MagicMock()
+        result = plex.reload(item, force=True)
+
+        assert result is item
+        plex.item_reload.assert_called_once_with(item)
+        assert plex.cached_items[501] == (item, True)
+
+    def test_top_level_get_all_still_populates_all_items(self):
+        items = [make_plex_item(rating_key=rk) for rk in (601, 602)]
+        plex = make_plex(_all_items=[])
+        plex.Plex.TYPE = "movie"
+        self._mock_listing(plex, items)
+
+        results = plex.get_all()
+
+        assert results == items
+        assert plex._all_items == items
+        for item in items:
+            assert plex.cached_items[item.ratingKey] == (item, False)
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# get_all pagination -- container_size
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class TestGetAllPagination:
+    """Verifies get_all()'s pagination loop against plex.container_size.
+
+    Unlike TestGetAll's ``_mock_listing`` (a single fixed page regardless of
+    the requested container_start/size), this wires ``Plex._server.query``
+    to genuinely slice the item list according to the
+    X-Plex-Container-Start/X-Plex-Container-Size headers it receives, so the
+    real pagination arithmetic in ``get_all`` is exercised end to end.
+    """
+
+    @staticmethod
+    def _mock_paginated_listing(plex, items):
+        plex.Plex.key = "1"
+        total = len(items)
+
+        def fake_query(key, headers=None):
+            start = int(headers["X-Plex-Container-Start"])
+            size = int(headers["X-Plex-Container-Size"])
+            page_items = items[start : start + size]
+            return SimpleNamespace(attrib={"totalSize": str(total)}, page_items=page_items)
+
+        plex.Plex._server.query = MagicMock(side_effect=fake_query)
+        plex.Plex.findItems = MagicMock(side_effect=lambda data, initpath=None: data.page_items)
+
+    def test_default_container_size_is_500_when_unset(self):
+        """Plex.__init__ reads container_size from params["plex"]; when the
+        config layer didn't set it, this documents the value get_all() must
+        fall back to -- verified against modules/config.py's check_container_size
+        default of 500."""
+        plex = make_plex(_all_items=[])
+        assert plex.container_size == 500
+
+    def test_explicit_container_size_is_used_in_request_headers(self):
+        items = [make_plex_item(rating_key=rk) for rk in range(1, 4)]
+        plex = make_plex(_all_items=[], container_size=250)
+        self._mock_paginated_listing(plex, items)
+
+        plex.get_all(builder_level="movie")
+
+        call = plex.Plex._server.query.call_args
+        assert call.kwargs["headers"]["X-Plex-Container-Size"] == "250"
+
+    def test_pagination_exact_multiple_of_page_size(self):
+        """20 items at a 10-item page size: exactly 2 pages, every item
+        returned exactly once, in order."""
+        items = [make_plex_item(rating_key=rk) for rk in range(1, 21)]
+        plex = make_plex(_all_items=[], container_size=10)
+        self._mock_paginated_listing(plex, items)
+
+        results = plex.get_all(builder_level="movie")
+
+        assert plex.Plex._server.query.call_count == 2
+        assert results == items
+        assert len(results) == 20
+        assert len({r.ratingKey for r in results}) == 20
+
+    def test_pagination_not_a_multiple_of_page_size(self):
+        """25 items at a 10-item page size: 3 pages (10, 10, 5), every item
+        returned exactly once, in order."""
+        items = [make_plex_item(rating_key=rk) for rk in range(1, 26)]
+        plex = make_plex(_all_items=[], container_size=10)
+        self._mock_paginated_listing(plex, items)
+
+        results = plex.get_all(builder_level="movie")
+
+        assert plex.Plex._server.query.call_count == 3
+        assert results == items
+        assert len(results) == 25
+        assert len({r.ratingKey for r in results}) == 25
+
+    def test_pagination_total_smaller_than_one_page(self):
+        """3 items at the default 500-item page size: a single request
+        satisfies the whole library."""
+        items = [make_plex_item(rating_key=rk) for rk in range(1, 4)]
+        plex = make_plex(_all_items=[])
+        self._mock_paginated_listing(plex, items)
+
+        results = plex.get_all(builder_level="movie")
+
+        assert plex.Plex._server.query.call_count == 1
+        assert results == items
+        assert len(results) == 3
+
+    def test_pagination_empty_library_issues_single_request(self):
+        plex = make_plex(_all_items=[], container_size=10)
+        self._mock_paginated_listing(plex, [])
+
+        results = plex.get_all(builder_level="movie")
+
+        assert plex.Plex._server.query.call_count == 1
+        assert results == []
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# item_cache
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class TestItemCache:
+    """``Library.item_cache`` releases ``cached_items``/``_all_items`` once a
+    library's run_order finishes, but must leave the (small) ID maps alone
+    since playlists resolve items through them after every library is done.
+    """
+
+    def test_clears_caches_after_normal_completion(self):
+        item = make_plex_item(rating_key=101)
+        plex = make_plex(cached_items={101: (item, True)}, _all_items=[item])
+
+        with plex.item_cache():
+            pass
+
+        assert plex.cached_items == {}
+        assert plex._all_items == []
+
+    def test_clears_caches_and_still_reraises_on_exception(self):
+        """Regression guard: release must use try/finally, not a bare trailing call.
+
+        A bare ``yield`` followed by cleanup code never reaches that cleanup
+        when the wrapped block raises -- ``contextmanager`` re-raises the
+        exception at the ``yield`` point and, absent a ``finally``, that
+        propagates out of the generator immediately. This test fails if the
+        implementation is written that way.
+        """
+        item = make_plex_item(rating_key=101)
+        plex = make_plex(cached_items={101: (item, True)}, _all_items=[item])
+
+        class _Boom(Exception):
+            pass
+
+        with pytest.raises(_Boom):
+            with plex.item_cache():
+                raise _Boom("library blew up mid-run")
+
+        assert plex.cached_items == {}
+        assert plex._all_items == []
+
+    def test_id_maps_are_not_cleared(self):
+        """The ID maps are small and playlists need them after every library finishes."""
+        item = make_plex_item(rating_key=101)
+        id_maps = dict(
+            movie_map={"tt0111161": [101]},
+            show_map={"tt0903747": [202]},
+            imdb_map={"tt0111161": [101]},
+            anidb_map={1: [101]},
+            mal_map={1: [101]},
+            movie_rating_key_map={101: "tt0111161"},
+            show_rating_key_map={202: "tt0903747"},
+            imdb_rating_key_map={101: "tt0111161"},
+            plex_map={"tt0111161": [101]},
+        )
+        plex = make_plex(cached_items={101: (item, True)}, _all_items=[item], **id_maps)
+
+        with plex.item_cache():
+            pass
+
+        for attr, expected in id_maps.items():
+            assert getattr(plex, attr) == expected, f"{attr} should not be touched by item_cache"
+
+    def test_fetch_item_after_release_falls_back_to_network(self):
+        """After release, fetch_item must still resolve the item via a fresh fetch."""
+        from plexapi.video import Movie
+
+        stale_item = make_plex_item(rating_key=101, title="Stale Cached Copy")
+        fresh_item = MagicMock(spec=Movie)
+        fresh_item.ratingKey = 101
+
+        plex = make_plex(cached_items={101: (stale_item, False)}, _all_items=[stale_item])
+        plex.item_reload = MagicMock()
+
+        with plex.item_cache():
+            pass
+        assert plex.cached_items == {}
+
+        plex.fetchItem = MagicMock(return_value=fresh_item)
+        result = plex.fetch_item(101)
+
+        assert result is fresh_item
+        plex.fetchItem.assert_called_once_with(101)
+        plex.item_reload.assert_called_once_with(fresh_item)
+
+    def test_all_items_is_defined_on_library_base_class(self):
+        """Regression: item_cache() clears self._all_items unconditionally on every
+        Library instance (see modules/library.py), but that attribute was previously
+        only ever set in Plex.__init__ -- a layering inversion, since Plex is just one
+        Library subclass. Library.__init__ (the ABC) must define it directly rather
+        than relying on a subclass to have set it first."""
+        import inspect
+
+        from modules.library import Library
+
+        source = inspect.getsource(Library.__init__)
+        assert "self._all_items" in source, "Library.__init__ must initialise self._all_items itself, not rely on a subclass (e.g. Plex) to have set it first."
+
 
 # ═══════════════════════════════════════════════════════════════════════
 # delete
@@ -628,3 +1060,182 @@ class TestEdgeCases:
         collection = MagicMock()
         plex.collection_order_query(collection, "release")
         collection.sortUpdate.assert_called_once_with(sort="release")
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# get_item_display_title / _parent_title_sort
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class TestGetItemDisplayTitle:
+    """get_item_display_title() feeds the overlays.py sorted() key (one call per
+    item). Its Season/Episode/Album branches used to call .show()/.artist()
+    unconditionally -- a network round-trip -- even though the result was only
+    ever used when sort=True, and even then re-fetched the same show/artist for
+    every child with no memoization. These tests pin: (1) sort=False never
+    touches the network at all, (2) sort=True resolves the parent from
+    cached_items first and only falls back to .show()/.artist() on a genuine
+    miss or an unusable cached value, and (3) every string produced is
+    byte-identical to the original unconditional-fetch formula.
+    """
+
+    # ── Album ────────────────────────────────────────────────────────────
+
+    def test_album_sort_false_matches_original_formula_and_skips_network(self):
+        item = MagicMock(spec=Album)
+        item.parentTitle = "Parent Artist"
+        item.title = "Album Title"
+        item.artist = MagicMock(side_effect=AssertionError(".artist() must not be called when sort=False"))
+        plex = make_plex()
+        assert plex.get_item_display_title(item, sort=False) == "Parent Artist Album Album Title"
+        item.artist.assert_not_called()
+
+    def test_album_sort_true_cache_hit_matches_original_formula_and_skips_network(self):
+        artist = make_plex_item(rating_key=55, titleSort="Artist Sort")
+        item = MagicMock(spec=Album)
+        item.parentRatingKey = 55
+        item.titleSort = "Album Sort"
+        item.artist = MagicMock(side_effect=AssertionError(".artist() must not be called on a cache hit"))
+        plex = make_plex(cached_items={55: (artist, False)})
+        assert plex.get_item_display_title(item, sort=True) == "Artist Sort Album Album Sort"
+        item.artist.assert_not_called()
+
+    def test_album_sort_true_cache_miss_falls_back_and_memoizes(self):
+        artist = make_plex_item(rating_key=55, titleSort="Artist Sort")
+        item = MagicMock(spec=Album)
+        item.parentRatingKey = 55
+        item.titleSort = "Album Sort"
+        item.artist = MagicMock(return_value=artist)
+        plex = make_plex()
+        assert plex.get_item_display_title(item, sort=True) == "Artist Sort Album Album Sort"
+        item.artist.assert_called_once()
+        # is_full=False: item_reload() is the only site allowed to write is_full=True (see
+        # plex.py:1186's include*=False + _autoReload=False contract); _parent_title_sort's
+        # fetch_parent() call doesn't go through it, so the seed must stay not-full.
+        assert plex.cached_items[55] == (artist, False)
+
+    # ── Season ───────────────────────────────────────────────────────────
+
+    def test_season_sort_false_matches_original_formula_and_skips_network(self):
+        item = MagicMock(spec=Season)
+        item.parentTitle = "Show Parent"
+        item.seasonNumber = 3
+        item.show = MagicMock(side_effect=AssertionError(".show() must not be called when sort=False"))
+        plex = make_plex()
+        assert plex.get_item_display_title(item, sort=False) == "Show Parent Season 3"
+        item.show.assert_not_called()
+
+    def test_season_sort_true_cache_hit_matches_original_formula_and_skips_network(self):
+        show = make_plex_item(rating_key=60, titleSort="Show Sort")
+        item = MagicMock(spec=Season)
+        item.parentRatingKey = 60
+        item.seasonNumber = 3
+        item.show = MagicMock(side_effect=AssertionError(".show() must not be called on a cache hit"))
+        plex = make_plex(cached_items={60: (show, False)})
+        assert plex.get_item_display_title(item, sort=True) == "Show Sort Season 3"
+        item.show.assert_not_called()
+
+    def test_season_sort_true_cache_miss_falls_back_and_memoizes(self):
+        show = make_plex_item(rating_key=60, titleSort="Show Sort")
+        item = MagicMock(spec=Season)
+        item.parentRatingKey = 60
+        item.seasonNumber = 3
+        item.show = MagicMock(return_value=show)
+        plex = make_plex()
+        assert plex.get_item_display_title(item, sort=True) == "Show Sort Season 3"
+        item.show.assert_called_once()
+        # is_full=False -- see the comment on the Album case above.
+        assert plex.cached_items[60] == (show, False)
+
+    # ── Episode ──────────────────────────────────────────────────────────
+
+    def test_episode_sort_false_matches_original_formula_and_skips_network(self):
+        item = MagicMock(spec=Episode)
+        item.grandparentTitle = "Grandparent Show"
+        item.seasonEpisode = "s01e02"
+        item.show = MagicMock(side_effect=AssertionError(".show() must not be called when sort=False"))
+        plex = make_plex()
+        assert plex.get_item_display_title(item, sort=False) == "Grandparent Show S01E02"
+        item.show.assert_not_called()
+
+    def test_episode_sort_true_cache_hit_matches_original_formula_and_skips_network(self):
+        show = make_plex_item(rating_key=70, titleSort="Show Sort")
+        item = MagicMock(spec=Episode)
+        item.grandparentRatingKey = 70
+        item.seasonEpisode = "s01e02"
+        item.show = MagicMock(side_effect=AssertionError(".show() must not be called on a cache hit"))
+        plex = make_plex(cached_items={70: (show, False)})
+        assert plex.get_item_display_title(item, sort=True) == "Show Sort S01E02"
+        item.show.assert_not_called()
+
+    def test_episode_sort_true_cache_miss_falls_back_and_memoizes(self):
+        show = make_plex_item(rating_key=70, titleSort="Show Sort")
+        item = MagicMock(spec=Episode)
+        item.grandparentRatingKey = 70
+        item.seasonEpisode = "s01e02"
+        item.show = MagicMock(return_value=show)
+        plex = make_plex()
+        assert plex.get_item_display_title(item, sort=True) == "Show Sort S01E02"
+        item.show.assert_called_once()
+        # is_full=False -- see the comment on the Album case above.
+        assert plex.cached_items[70] == (show, False)
+
+    def test_cached_parent_with_empty_titlesort_falls_back_instead_of_returning_empty(self):
+        """The failure mode called out in the task: a cached (possibly listing-shape)
+        parent whose titleSort reads as an empty string must NOT be trusted -- that
+        would silently produce a wrong (empty-prefixed) sort key. It must fall back
+        to .show(), exactly like a cache miss would."""
+        stale_parent = make_plex_item(rating_key=70, titleSort="")
+        real_show = make_plex_item(rating_key=70, titleSort="Real Show Sort")
+        item = MagicMock(spec=Episode)
+        item.grandparentRatingKey = 70
+        item.seasonEpisode = "s01e02"
+        item.show = MagicMock(return_value=real_show)
+        plex = make_plex(cached_items={70: (stale_parent, False)})
+        assert plex.get_item_display_title(item, sort=True) == "Real Show Sort S01E02"
+        item.show.assert_called_once()
+        # is_full=False -- see the comment on the Album case above.
+        assert plex.cached_items[70] == (real_show, False)
+
+    # ── default branch (Movie/Show/Artist/Track) ────────────────────────
+
+    def test_default_branch_matches_original_formula(self):
+        item = make_plex_item(rating_key=1, title="Movie Title", titleSort="Movie Sort")
+        plex = make_plex()
+        assert plex.get_item_display_title(item, sort=False) == "Movie Title"
+        assert plex.get_item_display_title(item, sort=True) == "Movie Sort"
+
+    # ── N+1 acceptance criteria ──────────────────────────────────────────
+
+    def test_sorting_episodes_across_shows_issues_at_most_one_lookup_per_show(self):
+        """Sorting N episodes across M shows must issue at most M parent lookups
+        (one .show() call per distinct show, not one per episode), and ZERO when
+        every show is already in cached_items (e.g. seeded by get_all())."""
+
+        def make_episodes(grandparent_key, show, count):
+            eps = []
+            for n in range(count):
+                ep = MagicMock(spec=Episode)
+                ep.grandparentRatingKey = grandparent_key
+                ep.seasonEpisode = f"s01e{n:02}"
+                ep.show = MagicMock(return_value=show)
+                eps.append(ep)
+            return eps
+
+        show_a = make_plex_item(rating_key=100, titleSort="Show A")
+        show_b = make_plex_item(rating_key=200, titleSort="Show B")
+        episodes = make_episodes(100, show_a, 5) + make_episodes(200, show_b, 5)
+
+        # Cold: at most one .show() call per distinct show (2 shows -> 2 calls, not 10).
+        plex = make_plex()
+        sorted(episodes, key=lambda ep: plex.get_item_display_title(ep, sort=True))
+        assert sum(ep.show.call_count for ep in episodes) == 2
+        assert sum(1 for ep in episodes if ep.grandparentRatingKey == 100 and ep.show.call_count == 1) == 1
+        assert sum(1 for ep in episodes if ep.grandparentRatingKey == 200 and ep.show.call_count == 1) == 1
+
+        # Already cached: zero lookups.
+        for ep in episodes:
+            ep.show.reset_mock()
+        plex2 = make_plex(cached_items={100: (show_a, False), 200: (show_b, False)})
+        sorted(episodes, key=lambda ep: plex2.get_item_display_title(ep, sort=True))
+        assert sum(ep.show.call_count for ep in episodes) == 0
