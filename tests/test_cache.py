@@ -1285,6 +1285,20 @@ class TestPopulateImdbBulk:
         with sqlite3.connect(cache.cache_path) as connection:
             assert connection.execute("SELECT COUNT(*) FROM imdb_bulk_episodes").fetchone()[0] == 2
 
+    def test_duplicate_episode_key_replaces_rather_than_raising(self, tmp_path):
+        # Real title.episode.tsv data can have multiple rows share a (parent, season,
+        # episode) key - e.g. several of a show's uncategorized episodes all carrying
+        # season="\N", episode="\N". The pre-cache in-memory implementation built this
+        # table as dict[key] = value, so a duplicate silently overwrote with the last row
+        # seen; a plain INSERT would instead raise sqlite3.IntegrityError on the primary
+        # key and crash population outright. Row order (last one wins) must match dict semantics.
+        cache = make_cache(tmp_path)
+        rows = [("tt0000100", "\\N", "\\N", "6.0"), ("tt0000100", "\\N", "\\N", "9.9")]
+        cache.populate_imdb_bulk("episode", iter(rows))
+        with sqlite3.connect(cache.cache_path) as connection:
+            result = connection.execute("SELECT rating FROM imdb_bulk_episodes WHERE parent_id = 'tt0000100'").fetchall()
+        assert result == [("9.9",)]
+
     def test_second_populate_replaces_first(self, tmp_path):
         cache = make_cache(tmp_path)
         cache.populate_imdb_bulk("ratings", iter([("tt0000001", "5.6"), ("tt0000002", "6.1")]))
@@ -1405,6 +1419,20 @@ class TestQueryImdbBulkRatingsAndGenres:
 
         assert len(result) == 1000
         assert all(imdb_id in result for imdb_id in present)
+
+
+class TestQueryImdbBulkRatingsAll:
+    # query_imdb_bulk_ratings_all is used by modules/imdb.py to build the title.episode
+    # join without a second title.ratings.tsv download - see its docstring for why a
+    # dedicated "dump the whole table" method exists alongside the chunked-by-id one.
+    def test_empty_table_returns_empty_dict(self, tmp_path):
+        cache = make_cache(tmp_path)
+        assert cache.query_imdb_bulk_ratings_all() == {}
+
+    def test_returns_full_table_as_dict(self, tmp_path):
+        cache = make_cache(tmp_path)
+        cache.populate_imdb_bulk("ratings", iter([("tt0000001", "5.6"), ("tt0000002", "6.1"), ("tt0000003", "7.4")]))
+        assert cache.query_imdb_bulk_ratings_all() == {"tt0000001": "5.6", "tt0000002": "6.1", "tt0000003": "7.4"}
 
 
 class TestQueryImdbBulkEpisodes:

@@ -22,10 +22,18 @@ def sql_identifier(name):
 
 # IMDb bulk dataset tables, keyed by the TSV suffix ("ratings", "basics", "episode") each is
 # sourced from - the same key doubles as the primary key of imdb_bulk_state.
+#
+# INSERT OR REPLACE (not plain INSERT): the pre-cache in-memory implementation built these
+# tables as dict[key] = value, so a duplicate key silently overwrote with the last row seen.
+# imdb_bulk_episodes' key is (parent_id, season, episode), and real title.episode.tsv data can
+# have multiple rows share that key - e.g. several of a show's "extra" episodes all carrying
+# season="\N", episode="\N". A plain INSERT would raise sqlite3.IntegrityError the first time
+# that happens, crashing population outright (a P2-6 violation - "do not crash"); REPLACE
+# reproduces the original last-row-wins behavior instead.
 IMDB_BULK_TABLES = {
-    "ratings": ("imdb_bulk_ratings", "INSERT INTO imdb_bulk_ratings(imdb_id, rating) VALUES(?, ?)"),
-    "basics": ("imdb_bulk_genres", "INSERT INTO imdb_bulk_genres(imdb_id, genres) VALUES(?, ?)"),
-    "episode": ("imdb_bulk_episodes", "INSERT INTO imdb_bulk_episodes(parent_id, season, episode, rating) VALUES(?, ?, ?, ?)"),
+    "ratings": ("imdb_bulk_ratings", "INSERT OR REPLACE INTO imdb_bulk_ratings(imdb_id, rating) VALUES(?, ?)"),
+    "basics": ("imdb_bulk_genres", "INSERT OR REPLACE INTO imdb_bulk_genres(imdb_id, genres) VALUES(?, ?)"),
+    "episode": ("imdb_bulk_episodes", "INSERT OR REPLACE INTO imdb_bulk_episodes(parent_id, season, episode, rating) VALUES(?, ?, ?, ?)"),
 }
 
 
@@ -1417,6 +1425,24 @@ class Cache:
         (SQLite's default parameter limit is 999). Returns {imdb_id: rating}; ids with no row
         are simply absent from the result."""
         return self._query_imdb_bulk_map("imdb_bulk_ratings", "imdb_id", "rating", imdb_ids)
+
+    def query_imdb_bulk_ratings_all(self):
+        """Return the entire imdb_id -> rating mapping from imdb_bulk_ratings.
+
+        Populating imdb_bulk_episodes requires joining every title.episode.tsv row against
+        its own rating by imdb_id, but the working set of ids is only known by reading that
+        (multi-million row) file - there is no id list to chunk against like
+        query_imdb_bulk_ratings takes. Re-downloading title.ratings.tsv a second time just to
+        build that join in memory would defeat the point of caching it, so the caller instead
+        reads the whole (already-fresh, already on disk) table here in one query. Only used by
+        the episode-population join, never by get_rating."""
+        results = {}
+        with self.connection as connection:
+            with closing(connection.cursor()) as cursor:
+                cursor.execute("SELECT imdb_id, rating FROM imdb_bulk_ratings")
+                for row in cursor.fetchall():
+                    results[row["imdb_id"]] = row["rating"]
+        return results
 
     def query_imdb_bulk_genres(self, imdb_ids):
         """Batch-fetch genres for `imdb_ids`, chunked like query_imdb_bulk_ratings. Genres are
