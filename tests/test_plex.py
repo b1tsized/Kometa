@@ -11,7 +11,9 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+from plexapi.audio import Album
 from plexapi.exceptions import BadRequest, NotFound
+from plexapi.video import Episode, Season
 from requests.exceptions import ConnectionError, ReadTimeout
 from tenacity import wait_none
 
@@ -1044,3 +1046,176 @@ class TestEdgeCases:
         collection = MagicMock()
         plex.collection_order_query(collection, "release")
         collection.sortUpdate.assert_called_once_with(sort="release")
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# get_item_display_title / _parent_title_sort
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class TestGetItemDisplayTitle:
+    """get_item_display_title() feeds the overlays.py sorted() key (one call per
+    item). Its Season/Episode/Album branches used to call .show()/.artist()
+    unconditionally -- a network round-trip -- even though the result was only
+    ever used when sort=True, and even then re-fetched the same show/artist for
+    every child with no memoization. These tests pin: (1) sort=False never
+    touches the network at all, (2) sort=True resolves the parent from
+    cached_items first and only falls back to .show()/.artist() on a genuine
+    miss or an unusable cached value, and (3) every string produced is
+    byte-identical to the original unconditional-fetch formula.
+    """
+
+    # ── Album ────────────────────────────────────────────────────────────
+
+    def test_album_sort_false_matches_original_formula_and_skips_network(self):
+        item = MagicMock(spec=Album)
+        item.parentTitle = "Parent Artist"
+        item.title = "Album Title"
+        item.artist = MagicMock(side_effect=AssertionError(".artist() must not be called when sort=False"))
+        plex = make_plex()
+        assert plex.get_item_display_title(item, sort=False) == "Parent Artist Album Album Title"
+        item.artist.assert_not_called()
+
+    def test_album_sort_true_cache_hit_matches_original_formula_and_skips_network(self):
+        artist = make_plex_item(rating_key=55, titleSort="Artist Sort")
+        item = MagicMock(spec=Album)
+        item.parentRatingKey = 55
+        item.titleSort = "Album Sort"
+        item.artist = MagicMock(side_effect=AssertionError(".artist() must not be called on a cache hit"))
+        plex = make_plex(cached_items={55: (artist, False)})
+        assert plex.get_item_display_title(item, sort=True) == "Artist Sort Album Album Sort"
+        item.artist.assert_not_called()
+
+    def test_album_sort_true_cache_miss_falls_back_and_memoizes(self):
+        artist = make_plex_item(rating_key=55, titleSort="Artist Sort")
+        item = MagicMock(spec=Album)
+        item.parentRatingKey = 55
+        item.titleSort = "Album Sort"
+        item.artist = MagicMock(return_value=artist)
+        plex = make_plex()
+        assert plex.get_item_display_title(item, sort=True) == "Artist Sort Album Album Sort"
+        item.artist.assert_called_once()
+        assert plex.cached_items[55] == (artist, True)
+
+    # ── Season ───────────────────────────────────────────────────────────
+
+    def test_season_sort_false_matches_original_formula_and_skips_network(self):
+        item = MagicMock(spec=Season)
+        item.parentTitle = "Show Parent"
+        item.seasonNumber = 3
+        item.show = MagicMock(side_effect=AssertionError(".show() must not be called when sort=False"))
+        plex = make_plex()
+        assert plex.get_item_display_title(item, sort=False) == "Show Parent Season 3"
+        item.show.assert_not_called()
+
+    def test_season_sort_true_cache_hit_matches_original_formula_and_skips_network(self):
+        show = make_plex_item(rating_key=60, titleSort="Show Sort")
+        item = MagicMock(spec=Season)
+        item.parentRatingKey = 60
+        item.seasonNumber = 3
+        item.show = MagicMock(side_effect=AssertionError(".show() must not be called on a cache hit"))
+        plex = make_plex(cached_items={60: (show, False)})
+        assert plex.get_item_display_title(item, sort=True) == "Show Sort Season 3"
+        item.show.assert_not_called()
+
+    def test_season_sort_true_cache_miss_falls_back_and_memoizes(self):
+        show = make_plex_item(rating_key=60, titleSort="Show Sort")
+        item = MagicMock(spec=Season)
+        item.parentRatingKey = 60
+        item.seasonNumber = 3
+        item.show = MagicMock(return_value=show)
+        plex = make_plex()
+        assert plex.get_item_display_title(item, sort=True) == "Show Sort Season 3"
+        item.show.assert_called_once()
+        assert plex.cached_items[60] == (show, True)
+
+    # ── Episode ──────────────────────────────────────────────────────────
+
+    def test_episode_sort_false_matches_original_formula_and_skips_network(self):
+        item = MagicMock(spec=Episode)
+        item.grandparentTitle = "Grandparent Show"
+        item.seasonEpisode = "s01e02"
+        item.show = MagicMock(side_effect=AssertionError(".show() must not be called when sort=False"))
+        plex = make_plex()
+        assert plex.get_item_display_title(item, sort=False) == "Grandparent Show S01E02"
+        item.show.assert_not_called()
+
+    def test_episode_sort_true_cache_hit_matches_original_formula_and_skips_network(self):
+        show = make_plex_item(rating_key=70, titleSort="Show Sort")
+        item = MagicMock(spec=Episode)
+        item.grandparentRatingKey = 70
+        item.seasonEpisode = "s01e02"
+        item.show = MagicMock(side_effect=AssertionError(".show() must not be called on a cache hit"))
+        plex = make_plex(cached_items={70: (show, False)})
+        assert plex.get_item_display_title(item, sort=True) == "Show Sort S01E02"
+        item.show.assert_not_called()
+
+    def test_episode_sort_true_cache_miss_falls_back_and_memoizes(self):
+        show = make_plex_item(rating_key=70, titleSort="Show Sort")
+        item = MagicMock(spec=Episode)
+        item.grandparentRatingKey = 70
+        item.seasonEpisode = "s01e02"
+        item.show = MagicMock(return_value=show)
+        plex = make_plex()
+        assert plex.get_item_display_title(item, sort=True) == "Show Sort S01E02"
+        item.show.assert_called_once()
+        assert plex.cached_items[70] == (show, True)
+
+    def test_cached_parent_with_empty_titlesort_falls_back_instead_of_returning_empty(self):
+        """The failure mode called out in the task: a cached (possibly listing-shape)
+        parent whose titleSort reads as an empty string must NOT be trusted -- that
+        would silently produce a wrong (empty-prefixed) sort key. It must fall back
+        to .show(), exactly like a cache miss would."""
+        stale_parent = make_plex_item(rating_key=70, titleSort="")
+        real_show = make_plex_item(rating_key=70, titleSort="Real Show Sort")
+        item = MagicMock(spec=Episode)
+        item.grandparentRatingKey = 70
+        item.seasonEpisode = "s01e02"
+        item.show = MagicMock(return_value=real_show)
+        plex = make_plex(cached_items={70: (stale_parent, False)})
+        assert plex.get_item_display_title(item, sort=True) == "Real Show Sort S01E02"
+        item.show.assert_called_once()
+        assert plex.cached_items[70] == (real_show, True)
+
+    # ── default branch (Movie/Show/Artist/Track) ────────────────────────
+
+    def test_default_branch_matches_original_formula(self):
+        item = make_plex_item(rating_key=1, title="Movie Title", titleSort="Movie Sort")
+        plex = make_plex()
+        assert plex.get_item_display_title(item, sort=False) == "Movie Title"
+        assert plex.get_item_display_title(item, sort=True) == "Movie Sort"
+
+    # ── N+1 acceptance criteria ──────────────────────────────────────────
+
+    def test_sorting_episodes_across_shows_issues_at_most_one_lookup_per_show(self):
+        """Sorting N episodes across M shows must issue at most M parent lookups
+        (one .show() call per distinct show, not one per episode), and ZERO when
+        every show is already in cached_items (e.g. seeded by get_all())."""
+
+        def make_episodes(grandparent_key, show, count):
+            eps = []
+            for n in range(count):
+                ep = MagicMock(spec=Episode)
+                ep.grandparentRatingKey = grandparent_key
+                ep.seasonEpisode = f"s01e{n:02}"
+                ep.show = MagicMock(return_value=show)
+                eps.append(ep)
+            return eps
+
+        show_a = make_plex_item(rating_key=100, titleSort="Show A")
+        show_b = make_plex_item(rating_key=200, titleSort="Show B")
+        episodes = make_episodes(100, show_a, 5) + make_episodes(200, show_b, 5)
+
+        # Cold: at most one .show() call per distinct show (2 shows -> 2 calls, not 10).
+        plex = make_plex()
+        sorted(episodes, key=lambda ep: plex.get_item_display_title(ep, sort=True))
+        assert sum(ep.show.call_count for ep in episodes) == 2
+        assert sum(1 for ep in episodes if ep.grandparentRatingKey == 100 and ep.show.call_count == 1) == 1
+        assert sum(1 for ep in episodes if ep.grandparentRatingKey == 200 and ep.show.call_count == 1) == 1
+
+        # Already cached: zero lookups.
+        for ep in episodes:
+            ep.show.reset_mock()
+        plex2 = make_plex(cached_items={100: (show_a, False), 200: (show_b, False)})
+        sorted(episodes, key=lambda ep: plex2.get_item_display_title(ep, sort=True))
+        assert sum(ep.show.call_count for ep in episodes) == 0

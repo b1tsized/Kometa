@@ -2614,16 +2614,53 @@ class Plex(Library):
 
         return map_key, attrs
 
+    def _parent_title_sort(self, parent_rating_key, fetch_parent):
+        """Resolve a Season/Episode/Album's parent (Show/Artist) ``titleSort`` for sort-key use.
+
+        Checks ``cached_items`` first so a show/artist already seeded by ``get_all()``
+        (Task 7) -- or by a prior call here -- isn't re-fetched over the network for
+        every child. A cached entry is trusted only if its ``titleSort`` is non-empty:
+        cached parents can be listing-shape objects (``is_full=False``), and while
+        plexapi's ``Video``/``Audio._loadData`` always falls back ``titleSort`` to
+        ``title`` when the XML omits it (so listing-shape objects are normally fine),
+        an explicit empty string wouldn't hit that fallback and would silently produce
+        the wrong sort order instead of erroring -- worse than the extra request.
+
+        Falls back to ``fetch_parent()`` (``.show()``/``.artist()``, a network call) on
+        a cache miss or an unusable cached value, exactly as the unconditional call this
+        replaces did, then seeds the now-full parent back into ``cached_items`` (never
+        downgrading an already-full entry) so later calls for the same parent resolve
+        without a repeat fetch.
+        """
+        if parent_rating_key is not None:
+            cached = self.cached_items.get(parent_rating_key)
+            if cached is not None:
+                title_sort = getattr(cached[0], "titleSort", None)
+                if title_sort:
+                    return title_sort
+        parent = fetch_parent()
+        if parent_rating_key is not None:
+            cached = self.cached_items.get(parent_rating_key)
+            if cached is None or not cached[1]:
+                self.cached_items[parent_rating_key] = (parent, True)
+        return parent.titleSort
+
     def get_item_display_title(self, item_to_sort, sort=False):
         if isinstance(item_to_sort, Album):
-            artist = item_to_sort.artist()  # type: ignore[union-attr]
-            return f"{artist.titleSort if sort else item_to_sort.parentTitle} Album {item_to_sort.titleSort if sort else item_to_sort.title}"  # type: ignore[union-attr]
+            if not sort:
+                return f"{item_to_sort.parentTitle} Album {item_to_sort.title}"
+            artist_sort = self._parent_title_sort(item_to_sort.parentRatingKey, item_to_sort.artist)  # type: ignore[union-attr]
+            return f"{artist_sort} Album {item_to_sort.titleSort}"  # type: ignore[union-attr]
         elif isinstance(item_to_sort, Season):
-            show = item_to_sort.show()
-            return f"{show.titleSort if sort else item_to_sort.parentTitle} Season {item_to_sort.seasonNumber}"  # type: ignore[union-attr]
+            if not sort:
+                return f"{item_to_sort.parentTitle} Season {item_to_sort.seasonNumber}"  # type: ignore[union-attr]
+            show_sort = self._parent_title_sort(item_to_sort.parentRatingKey, item_to_sort.show)
+            return f"{show_sort} Season {item_to_sort.seasonNumber}"  # type: ignore[union-attr]
         elif isinstance(item_to_sort, Episode):
-            show = item_to_sort.show()
-            return f"{show.titleSort if sort else item_to_sort.grandparentTitle} {item_to_sort.seasonEpisode.upper()}"  # type: ignore[union-attr]
+            if not sort:
+                return f"{item_to_sort.grandparentTitle} {item_to_sort.seasonEpisode.upper()}"  # type: ignore[union-attr]
+            show_sort = self._parent_title_sort(item_to_sort.grandparentRatingKey, item_to_sort.show)
+            return f"{show_sort} {item_to_sort.seasonEpisode.upper()}"  # type: ignore[union-attr]
         else:
             return item_to_sort.titleSort if sort else item_to_sort.title
 

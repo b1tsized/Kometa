@@ -21,6 +21,23 @@ class Overlays:
         self.library = library
         self.overlays = []
 
+    def _runtime_values(self, item, level, memo):
+        """Return the filtered child-duration list for a show/season/artist/album.
+
+        ``item.episodes()``/``item.tracks()`` is a network round-trip. The ``runtime``
+        and ``total_runtime`` text-overlay variables -- and the cache-based change
+        detection check above them -- all need this same filtered duration list for a
+        given item, so it is fetched at most once per item and shared via ``memo``,
+        which callers scope to a single loop iteration (one dict per item) so results
+        never leak between items.
+        """
+        key = "episodes" if level in ["show", "season"] else "tracks"
+        if key not in memo:
+            with timings.track("overlay_runtime_lookup", library=self.library.name):
+                children = item.episodes() if key == "episodes" else item.tracks()
+            memo[key] = [ep.duration for ep in children if hasattr(ep, "duration") and ep.duration]
+        return memo[key]
+
     def run_overlays(self):
         overlay_start = datetime.now()
         logger.info("")
@@ -78,6 +95,8 @@ class Overlays:
             timings.registry.library_ctx = self.library.name
             for i, (over_key, (item, over_names)) in enumerate(sorted(key_to_overlays.items(), key=lambda io: self.library.get_item_display_title(io[1][0], sort=True)), 1):
                 item_title = self.library.get_item_display_title(item)
+                # Fresh per item so item.episodes()/item.tracks() results never leak across items.
+                child_items_cache = {}
 
                 try:
                     logger.ghost(f"Overlaying: ({i}/{total_keys}) {item_title}")
@@ -138,9 +157,7 @@ class Overlays:
                                         except Failed:
                                             continue
                                     elif actual == "total_runtime":
-                                        with timings.track("overlay_runtime_lookup", library=self.library.name):
-                                            sub_items = item.episodes() if current_overlay.level in ["show", "season"] else item.tracks()
-                                            sub_items = [ep.duration for ep in sub_items if hasattr(ep, "duration") and ep.duration]
+                                        sub_items = self._runtime_values(item, current_overlay.level, child_items_cache)
                                         real_value = sum(sub_items)
                                     else:
                                         if not hasattr(item, actual):
@@ -288,14 +305,10 @@ class Overlays:
                                             if hasattr(item, "duration") and item.duration:
                                                 actual_value = item.duration
                                             else:
-                                                with timings.track("overlay_runtime_lookup", library=self.library.name):
-                                                    sub_items = item.episodes() if text_overlay.level in ["show", "season"] else item.tracks()  # type: ignore[union-attr]
-                                                    sub_items = [ep.duration for ep in sub_items if hasattr(ep, "duration") and ep.duration]  # type: ignore[union-attr]
+                                                sub_items = self._runtime_values(item, text_overlay.level, child_items_cache)
                                                 actual_value = sum(sub_items) / len(sub_items)
                                         elif format_var == "total_runtime":
-                                            with timings.track("overlay_runtime_lookup", library=self.library.name):
-                                                sub_items = item.episodes() if text_overlay.level in ["show", "season"] else item.tracks()  # type: ignore[union-attr]
-                                                sub_items = [ep.duration for ep in sub_items if hasattr(ep, "duration") and ep.duration]  # type: ignore[union-attr]
+                                            sub_items = self._runtime_values(item, text_overlay.level, child_items_cache)
                                             actual_value = sum(sub_items)
                                         else:
                                             if not hasattr(item, actual_attr) or getattr(item, actual_attr) is None:
