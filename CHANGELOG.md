@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Stream `title.episode.tsv.gz` rows directly from the gzip stream instead of materializing the full ~9.8M-row list, and pool the ~29 distinct genre strings in `title.basics` so repeated genres share one string object per row instead of allocating a fresh one each time. Removes the ~1 GB intermediate `.tsv` file the previous implementation wrote and deleted for every IMDb interface download, and cuts peak memory for `mass_episode_critic_rating_update` and `mass_genre_update` IMDb sources by multiple gigabytes. No output change.
+- Add `imdb_bulk_ratings`/`imdb_bulk_genres`/`imdb_bulk_episodes`/`imdb_bulk_state` tables to the SQLite cache, with batched streaming population (`populate_imdb_bulk`, `executemany` in transactional 50k-row batches) and chunked batch-prefetch lookups (`query_imdb_bulk_ratings`/`query_imdb_bulk_genres`/`query_imdb_bulk_episodes`, `IN (...)` chunked at 900 ids), so the large IMDb `title.ratings`/`title.basics`/`title.episode` datasets can move from in-memory lookup dicts held for the whole run into the on-disk cache. Storage only in this change; `modules/imdb.py` is not yet wired to it.
 
 ## [v2.4.6] - 2026-07-30
 ### Added

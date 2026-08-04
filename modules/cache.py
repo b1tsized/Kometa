@@ -20,6 +20,15 @@ def sql_identifier(name):
     return str(name)
 
 
+# IMDb bulk dataset tables, keyed by the TSV suffix ("ratings", "basics", "episode") each is
+# sourced from - the same key doubles as the primary key of imdb_bulk_state.
+IMDB_BULK_TABLES = {
+    "ratings": ("imdb_bulk_ratings", "INSERT INTO imdb_bulk_ratings(imdb_id, rating) VALUES(?, ?)"),
+    "basics": ("imdb_bulk_genres", "INSERT INTO imdb_bulk_genres(imdb_id, genres) VALUES(?, ?)"),
+    "episode": ("imdb_bulk_episodes", "INSERT INTO imdb_bulk_episodes(parent_id, season, episode, rating) VALUES(?, ?, ?, ?)"),
+}
+
+
 @timings.wrap_cache_methods
 class Cache:
     def __init__(self, config_path, expiration):
@@ -350,6 +359,26 @@ class Cache:
                         people_data TEXT,
                         expiration_date TEXT,
                         UNIQUE(item_id, people_type))""")
+                # IMDb bulk datasets (title.ratings/title.basics/title.episode), streamed in from
+                # cache.populate_imdb_bulk() instead of held as in-memory lookup dicts for the run.
+                # WITHOUT ROWID: narrow rows with a TEXT primary key, so this avoids the duplicate
+                # index and extra B-tree indirection a rowid table would add.
+                cursor.execute("""CREATE TABLE IF NOT EXISTS imdb_bulk_ratings (
+                    imdb_id TEXT PRIMARY KEY,
+                    rating TEXT) WITHOUT ROWID""")
+                cursor.execute("""CREATE TABLE IF NOT EXISTS imdb_bulk_genres (
+                    imdb_id TEXT PRIMARY KEY,
+                    genres TEXT) WITHOUT ROWID""")
+                cursor.execute("""CREATE TABLE IF NOT EXISTS imdb_bulk_episodes (
+                    parent_id TEXT,
+                    season TEXT,
+                    episode TEXT,
+                    rating TEXT,
+                    PRIMARY KEY (parent_id, season, episode)) WITHOUT ROWID""")
+                cursor.execute("""CREATE TABLE IF NOT EXISTS imdb_bulk_state (
+                    interface TEXT PRIMARY KEY,
+                    loaded_at TEXT,
+                    row_count INTEGER)""")
                 cursor.execute("SELECT count(name) FROM sqlite_master WHERE type='table' AND name='image_map'")
                 if cursor.fetchone()[0] > 0:
                     cursor.execute("SELECT DISTINCT library FROM image_map")
@@ -1328,6 +1357,102 @@ class Cache:
                 cursor.execute("INSERT OR IGNORE INTO imdb_parental(imdb_id) VALUES(?)", (imdb_id,))
                 update_sql = "UPDATE imdb_parental SET nudity = ?, violence = ?, profanity = ?, alcohol = ?, " "frightening = ?, expiration_date = ? WHERE imdb_id = ?"
                 cursor.execute(update_sql, (parental["Nudity"], parental["Violence"], parental["Profanity"], parental["Alcohol"], parental["Frightening"], expiration_date.strftime("%Y-%m-%d"), imdb_id))
+
+    # IMDb bulk datasets (title.ratings/title.basics/title.episode). These are large
+    # (millions of rows), sparsely accessed (a user's library is a tiny fraction of the
+    # full dataset) lookup tables, so they live in imdb_bulk_ratings/imdb_bulk_genres/
+    # imdb_bulk_episodes rather than as in-memory dicts held for the whole run. See
+    # IMDB_BULK_TABLES above for the interface -> table/insert-statement mapping.
+
+    def query_imdb_bulk_state(self, interface, expiration):
+        loaded_at = None
+        row_count = None
+        expired = None
+        with self.connection as connection:
+            with closing(connection.cursor()) as cursor:
+                cursor.execute("SELECT * FROM imdb_bulk_state WHERE interface = ?", (interface,))
+                row = cursor.fetchone()
+                if row and row["loaded_at"]:
+                    loaded_at = row["loaded_at"]
+                    row_count = row["row_count"]
+                    datetime_object = datetime.strptime(loaded_at, "%Y-%m-%d")
+                    time_between_insertion = datetime.now() - datetime_object
+                    expired = time_between_insertion.days > expiration
+        return loaded_at, row_count, expired
+
+    def update_imdb_bulk_state(self, interface, row_count):
+        loaded_at = datetime.now().strftime("%Y-%m-%d")
+        with self.connection as connection:
+            with closing(connection.cursor()) as cursor:
+                cursor.execute("INSERT OR IGNORE INTO imdb_bulk_state(interface) VALUES(?)", (interface,))
+                cursor.execute("UPDATE imdb_bulk_state SET loaded_at = ?, row_count = ? WHERE interface = ?", (loaded_at, row_count, interface))
+
+    def populate_imdb_bulk(self, interface, row_iter, batch_size=50000):
+        """Stream `row_iter` (an iterator of row tuples matching the target table's columns)
+        into the imdb_bulk_* table for `interface`, replacing its existing contents.
+
+        `executemany`s in batches of `batch_size` so at most `batch_size` rows are ever held
+        in memory at once - the iterator is never materialized in full - and the delete plus
+        every batch insert run inside the one transaction this method's `with self.connection`
+        block opens, so an interruption (a raised exception, including one raised by `row_iter`
+        itself) rolls back the whole population instead of leaving the table half-populated.
+        """
+        if interface not in IMDB_BULK_TABLES:
+            raise ValueError(f"Cache Error: unknown IMDb bulk interface: {interface!r}")
+        table_name, insert_sql = IMDB_BULK_TABLES[interface]
+        with self.connection as connection:
+            with closing(connection.cursor()) as cursor:
+                cursor.execute(f"DELETE FROM {table_name}")  # nosec B608 - table_name comes from the fixed IMDB_BULK_TABLES mapping, not user input
+                batch = []
+                for row in row_iter:
+                    batch.append(row)
+                    if len(batch) >= batch_size:
+                        cursor.executemany(insert_sql, batch)
+                        batch = []
+                if batch:
+                    cursor.executemany(insert_sql, batch)
+
+    def query_imdb_bulk_ratings(self, imdb_ids):
+        """Batch-fetch ratings for `imdb_ids`, chunking the IN(...) clause at 900 placeholders
+        (SQLite's default parameter limit is 999). Returns {imdb_id: rating}; ids with no row
+        are simply absent from the result."""
+        return self._query_imdb_bulk_map("imdb_bulk_ratings", "imdb_id", "rating", imdb_ids)
+
+    def query_imdb_bulk_genres(self, imdb_ids):
+        """Batch-fetch genres for `imdb_ids`, chunked like query_imdb_bulk_ratings. Genres are
+        stored as the raw comma-joined TSV string, split back into a list here on read."""
+        raw = self._query_imdb_bulk_map("imdb_bulk_genres", "imdb_id", "genres", imdb_ids)
+        return {imdb_id: (genres.split(",") if genres else []) for imdb_id, genres in raw.items()}
+
+    def _query_imdb_bulk_map(self, table_name, key_column, value_column, ids):
+        table_name, key_column, value_column = sql_identifier(table_name), sql_identifier(key_column), sql_identifier(value_column)
+        results = {}
+        ids = list(ids)
+        with self.connection as connection:
+            with closing(connection.cursor()) as cursor:
+                for i in range(0, len(ids), 900):
+                    chunk = ids[i : i + 900]
+                    placeholders = ",".join("?" * len(chunk))
+                    cursor.execute(f"SELECT {key_column}, {value_column} FROM {table_name} WHERE {key_column} IN ({placeholders})", chunk)  # nosec B608 - identifiers validated by sql_identifier(); placeholders are '?' only
+                    for row in cursor.fetchall():
+                        results[row[key_column]] = row[value_column]
+        return results
+
+    def query_imdb_bulk_episodes(self, parent_ids):
+        """Batch-fetch episode ratings for `parent_ids` (show-level IMDb ids), chunked like
+        query_imdb_bulk_ratings. Returns {parent_id: {season: {episode: rating}}} covering only
+        the requested shows, not the full table."""
+        results = {}
+        parent_ids = list(parent_ids)
+        with self.connection as connection:
+            with closing(connection.cursor()) as cursor:
+                for i in range(0, len(parent_ids), 900):
+                    chunk = parent_ids[i : i + 900]
+                    placeholders = ",".join("?" * len(chunk))
+                    cursor.execute(f"SELECT parent_id, season, episode, rating FROM imdb_bulk_episodes WHERE parent_id IN ({placeholders})", chunk)  # nosec B608 - placeholders are '?' only
+                    for row in cursor.fetchall():
+                        results.setdefault(row["parent_id"], {}).setdefault(row["season"], {})[row["episode"]] = row["rating"]
+        return results
 
     def query_ergast(self, year, expiration):
         ergast_list = []

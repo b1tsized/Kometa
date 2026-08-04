@@ -43,6 +43,56 @@ def table_exists(cache: Cache, table_name: str) -> bool:
             return cur.fetchone()[0] > 0
 
 
+class _TrackingCursor:
+    """Wraps a real sqlite3 cursor to count rows passed to executemany(). sqlite3.Cursor is a
+    C extension type and can't be monkeypatched directly (its methods are read-only), so this
+    proxies everything through __getattr__ and only overrides executemany()."""
+
+    def __init__(self, real_cursor, flushed):
+        self._real_cursor = real_cursor
+        self._flushed = flushed
+
+    def executemany(self, sql, seq):
+        seq = list(seq)
+        result = self._real_cursor.executemany(sql, seq)
+        self._flushed["count"] += len(seq)
+        return result
+
+    def __getattr__(self, name):
+        return getattr(self._real_cursor, name)
+
+
+class _TrackingConnection:
+    """Same idea as _TrackingCursor, one level up: wraps a real sqlite3 connection so
+    connection.cursor() hands back a _TrackingCursor instead of a bare sqlite3.Cursor."""
+
+    def __init__(self, real_connection, flushed):
+        self._real_connection = real_connection
+        self._flushed = flushed
+
+    def cursor(self):
+        return _TrackingCursor(self._real_connection.cursor(), self._flushed)
+
+    def __enter__(self):
+        self._real_connection.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        return self._real_connection.__exit__(exc_type, exc_val, exc_tb)
+
+    def __getattr__(self, name):
+        return getattr(self._real_connection, name)
+
+
+def track_executemany_flushes(cache: Cache) -> dict:
+    """Swap cache's already-open connection for a _TrackingConnection wrapper so every
+    executemany() call anywhere in cache.py is counted. Returns the shared {"count": int}
+    dict the caller reads to see how many rows have actually reached the DB so far."""
+    flushed = {"count": 0}
+    cache._connection = _TrackingConnection(cache.connection, flushed)
+    return flushed
+
+
 def make_tmdb_episode(show_id=209867, episode_id=6855841, season_number=1, episode_number=28, vote_average=9.5, imdb_id=None, tvdb_id=None):
     return SimpleNamespace(
         tmdb_id=show_id,
@@ -95,6 +145,10 @@ class TestInit:
             "overlay_value_cache",
             "testing",
             "letterboxd_incremental_state",
+            "imdb_bulk_ratings",
+            "imdb_bulk_genres",
+            "imdb_bulk_episodes",
+            "imdb_bulk_state",
         ]:
             assert table_exists(cache, table), f"Table {table} not created"
 
@@ -1121,3 +1175,281 @@ class TestSqlIdentifierValidation:
         cache = make_cache(tmp_path)
         cache._update_map("letterboxd_map", "letterboxd_id", 9, "tmdb_id", 99, False)
         assert cache._query_map("letterboxd_map", 9, "letterboxd_id", "tmdb_id")[0] == 99
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# IMDb bulk datasets (title.ratings/title.basics/title.episode)
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class TestImdbBulkSchema:
+    def test_creates_expected_tables(self, tmp_path):
+        cache = make_cache(tmp_path)
+        for table in ["imdb_bulk_ratings", "imdb_bulk_genres", "imdb_bulk_episodes", "imdb_bulk_state"]:
+            assert table_exists(cache, table), f"Table {table} not created"
+
+    def test_tables_are_without_rowid(self, tmp_path):
+        # WITHOUT ROWID is the point of P2-4; assert it actually landed rather than just that
+        # the table exists, by checking sqlite_master's stored DDL for each table.
+        cache = make_cache(tmp_path)
+        with sqlite3.connect(cache.cache_path) as connection:
+            for table in ["imdb_bulk_ratings", "imdb_bulk_genres", "imdb_bulk_episodes"]:
+                sql = connection.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone()[0]
+                assert "WITHOUT ROWID" in sql, f"{table} was not created WITHOUT ROWID"
+        # imdb_bulk_state is a tiny singleton-per-interface table; it doesn't need WITHOUT ROWID.
+
+    def test_idempotent_on_preexisting_cache_db(self, tmp_path):
+        # A DB already built by the current schema (i.e. a real upgrading user's cache file)
+        # must open a second time without error and keep the tables it already created.
+        cache = make_cache(tmp_path)
+        cache.populate_imdb_bulk("ratings", iter([("tt0000001", "5.5")]))
+
+        reopened = make_cache(tmp_path)
+
+        assert table_exists(reopened, "imdb_bulk_ratings")
+        assert reopened.query_imdb_bulk_ratings(["tt0000001"]) == {"tt0000001": "5.5"}
+
+
+class TestImdbBulkState:
+    def test_missing_state_returns_none(self, tmp_path):
+        cache = make_cache(tmp_path)
+        loaded_at, row_count, expired = cache.query_imdb_bulk_state("ratings", 1)
+        assert loaded_at is None
+        assert row_count is None
+        assert expired is None
+
+    def test_update_then_query_round_trips(self, tmp_path):
+        cache = make_cache(tmp_path)
+        cache.update_imdb_bulk_state("ratings", 12148952)
+        loaded_at, row_count, expired = cache.query_imdb_bulk_state("ratings", 1)
+        assert loaded_at is not None
+        assert row_count == 12148952
+        assert expired is False
+
+    def test_state_is_expired_after_window(self, tmp_path):
+        cache = make_cache(tmp_path)
+        cache.update_imdb_bulk_state("basics", 100)
+        stale = (datetime.now() - timedelta(days=5)).strftime("%Y-%m-%d")
+        with sqlite3.connect(cache.cache_path) as connection:
+            connection.execute("UPDATE imdb_bulk_state SET loaded_at = ? WHERE interface = ?", (stale, "basics"))
+
+        _, _, expired = cache.query_imdb_bulk_state("basics", 1)
+
+        assert expired is True
+
+    def test_interfaces_track_state_independently(self, tmp_path):
+        cache = make_cache(tmp_path)
+        cache.update_imdb_bulk_state("ratings", 1)
+        cache.update_imdb_bulk_state("episode", 2)
+        _, ratings_count, _ = cache.query_imdb_bulk_state("ratings", 1)
+        _, episode_count, _ = cache.query_imdb_bulk_state("episode", 1)
+        assert ratings_count == 1
+        assert episode_count == 2
+
+    def test_repeated_update_overwrites_not_accumulates(self, tmp_path):
+        cache = make_cache(tmp_path)
+        cache.update_imdb_bulk_state("ratings", 100)
+        cache.update_imdb_bulk_state("ratings", 200)
+        with sqlite3.connect(cache.cache_path) as connection:
+            assert connection.execute("SELECT COUNT(*) FROM imdb_bulk_state WHERE interface = 'ratings'").fetchone()[0] == 1
+        _, row_count, _ = cache.query_imdb_bulk_state("ratings", 1)
+        assert row_count == 200
+
+
+class TestPopulateImdbBulk:
+    def test_rejects_unknown_interface(self, tmp_path):
+        cache = make_cache(tmp_path)
+        with pytest.raises(ValueError):
+            cache.populate_imdb_bulk("nonsense", iter([]))
+
+    def test_populates_ratings_table(self, tmp_path):
+        cache = make_cache(tmp_path)
+        rows = [("tt0000001", "5.6"), ("tt0000002", "6.1"), ("tt0000003", "7.4")]
+        cache.populate_imdb_bulk("ratings", iter(rows))
+        with sqlite3.connect(cache.cache_path) as connection:
+            assert connection.execute("SELECT COUNT(*) FROM imdb_bulk_ratings").fetchone()[0] == 3
+
+    def test_populates_genres_table_storing_raw_string(self, tmp_path):
+        # Genres must be stored exactly as the raw comma-joined TSV string - no splitting at
+        # write time - so the round trip through storage is lossless (splitting happens on read).
+        cache = make_cache(tmp_path)
+        cache.populate_imdb_bulk("basics", iter([("tt0000001", "Comedy,Drama,Family")]))
+        with sqlite3.connect(cache.cache_path) as connection:
+            row = connection.execute("SELECT genres FROM imdb_bulk_genres WHERE imdb_id = 'tt0000001'").fetchone()
+        assert row[0] == "Comedy,Drama,Family"
+
+    def test_populates_episodes_table(self, tmp_path):
+        cache = make_cache(tmp_path)
+        rows = [("tt0000100", "1", "1", "8.1"), ("tt0000100", "1", "2", "8.3")]
+        cache.populate_imdb_bulk("episode", iter(rows))
+        with sqlite3.connect(cache.cache_path) as connection:
+            assert connection.execute("SELECT COUNT(*) FROM imdb_bulk_episodes").fetchone()[0] == 2
+
+    def test_second_populate_replaces_first(self, tmp_path):
+        cache = make_cache(tmp_path)
+        cache.populate_imdb_bulk("ratings", iter([("tt0000001", "5.6"), ("tt0000002", "6.1")]))
+        cache.populate_imdb_bulk("ratings", iter([("tt0000003", "7.4")]))
+        with sqlite3.connect(cache.cache_path) as connection:
+            rows = connection.execute("SELECT imdb_id, rating FROM imdb_bulk_ratings").fetchall()
+        assert rows == [("tt0000003", "7.4")]
+
+    def test_batches_hold_at_most_batch_size_rows_in_memory(self, tmp_path):
+        # Track how many rows the generator has produced but NOT yet been flushed to the DB
+        # (via executemany) at the moment each new row is pulled. If populate_imdb_bulk ever
+        # materialized the whole iterator (e.g. list(row_iter)) before inserting, this
+        # high-water mark would jump to the full row count instead of staying <= batch_size.
+        cache = make_cache(tmp_path)
+        total_rows = 205
+        batch_size = 50
+        high_water = {"max": 0}
+        flushed = track_executemany_flushes(cache)
+
+        def row_source():
+            for i in range(total_rows):
+                outstanding = i - flushed["count"]
+                high_water["max"] = max(high_water["max"], outstanding)
+                yield (f"tt{i:07d}", "5.0")
+
+        cache.populate_imdb_bulk("ratings", row_source(), batch_size=batch_size)
+
+        assert flushed["count"] == total_rows
+        assert high_water["max"] <= batch_size, f"held {high_water['max']} rows in memory, batch_size was {batch_size}"
+
+    def test_exception_mid_population_rolls_back(self, tmp_path):
+        # batch_size=1 means the first yielded row is flushed via executemany before the
+        # generator raises on its second pull - so this covers rollback of a transaction that
+        # already contains a completed DELETE and at least one successful batch insert.
+        cache = make_cache(tmp_path)
+        cache.populate_imdb_bulk("ratings", iter([("tt0000001", "5.6")]))
+
+        def exploding_rows():
+            yield ("tt0000002", "6.1")
+            raise RuntimeError("simulated interrupted download")
+
+        with pytest.raises(RuntimeError):
+            cache.populate_imdb_bulk("ratings", exploding_rows(), batch_size=1)
+
+        with sqlite3.connect(cache.cache_path) as connection:
+            rows = connection.execute("SELECT imdb_id, rating FROM imdb_bulk_ratings").fetchall()
+        assert rows == [("tt0000001", "5.6")], "rollback must leave the table exactly as it was before the failed populate"
+
+    def test_exception_before_any_flush_rolls_back(self, tmp_path):
+        # Same as above but batch_size is never reached (50000, well above the 1 row produced
+        # before the raise), so no executemany ever runs - the only statement in the
+        # transaction is the initial DELETE. Proves rollback also covers that path, not only
+        # one where a batch already flushed.
+        cache = make_cache(tmp_path)
+        cache.populate_imdb_bulk("ratings", iter([("tt0000001", "5.6")]))
+
+        def exploding_rows():
+            yield ("tt0000002", "6.1")
+            raise RuntimeError("simulated interrupted download")
+
+        with pytest.raises(RuntimeError):
+            cache.populate_imdb_bulk("ratings", exploding_rows(), batch_size=50000)
+
+        with sqlite3.connect(cache.cache_path) as connection:
+            rows = connection.execute("SELECT imdb_id, rating FROM imdb_bulk_ratings").fetchall()
+        assert rows == [("tt0000001", "5.6")]
+
+
+class TestQueryImdbBulkRatingsAndGenres:
+    def test_returns_only_matching_ids(self, tmp_path):
+        cache = make_cache(tmp_path)
+        cache.populate_imdb_bulk("ratings", iter([("tt0000001", "5.6"), ("tt0000002", "6.1")]))
+        result = cache.query_imdb_bulk_ratings(["tt0000001", "tt9999999"])
+        assert result == {"tt0000001": "5.6"}
+
+    def test_empty_input_returns_empty_dict(self, tmp_path):
+        cache = make_cache(tmp_path)
+        cache.populate_imdb_bulk("ratings", iter([("tt0000001", "5.6")]))
+        assert cache.query_imdb_bulk_ratings([]) == {}
+
+    def test_genres_split_on_read(self, tmp_path):
+        cache = make_cache(tmp_path)
+        cache.populate_imdb_bulk("basics", iter([("tt0000001", "Comedy,Drama,Family"), ("tt0000002", "Action")]))
+        result = cache.query_imdb_bulk_genres(["tt0000001", "tt0000002"])
+        assert result == {"tt0000001": ["Comedy", "Drama", "Family"], "tt0000002": ["Action"]}
+
+    def test_genres_missing_id_absent_from_result(self, tmp_path):
+        cache = make_cache(tmp_path)
+        cache.populate_imdb_bulk("basics", iter([("tt0000001", "Comedy")]))
+        result = cache.query_imdb_bulk_genres(["tt0000001", "tt0000404"])
+        assert "tt0000404" not in result
+
+    def test_chunks_beyond_900_parameter_limit(self, tmp_path):
+        # SQLite's default parameter limit is 999; the IN(...) clause must chunk at 900 so a
+        # library with more than that many IMDb ids doesn't blow the limit or silently drop ids
+        # past the boundary. Use 1801 ids (900 + 900 + 1) so the boundary itself is exercised.
+        cache = make_cache(tmp_path)
+        ids = [f"tt{i:07d}" for i in range(1801)]
+        rows = [(imdb_id, "5.0") for imdb_id in ids]
+        cache.populate_imdb_bulk("ratings", iter(rows))
+
+        result = cache.query_imdb_bulk_ratings(ids)
+
+        assert len(result) == 1801
+        assert result[ids[0]] == "5.0"
+        assert result[ids[899]] == "5.0"  # end of first chunk
+        assert result[ids[900]] == "5.0"  # start of second chunk
+        assert result[ids[1800]] == "5.0"  # lone id in the third chunk
+
+    def test_chunking_ignores_ids_not_present(self, tmp_path):
+        # Mixed hit/miss across a chunk boundary: only ids that exist in the table come back.
+        cache = make_cache(tmp_path)
+        present = [f"tt{i:07d}" for i in range(1000)]
+        cache.populate_imdb_bulk("ratings", iter((imdb_id, "5.0") for imdb_id in present))
+        query_ids = present + [f"missing{i:07d}" for i in range(950)]
+
+        result = cache.query_imdb_bulk_ratings(query_ids)
+
+        assert len(result) == 1000
+        assert all(imdb_id in result for imdb_id in present)
+
+
+class TestQueryImdbBulkEpisodes:
+    def test_nested_shape(self, tmp_path):
+        cache = make_cache(tmp_path)
+        cache.populate_imdb_bulk(
+            "episode",
+            iter(
+                [
+                    ("tt0000100", "1", "1", "8.1"),
+                    ("tt0000100", "1", "2", "8.3"),
+                    ("tt0000100", "2", "1", "9.0"),
+                ]
+            ),
+        )
+        result = cache.query_imdb_bulk_episodes(["tt0000100"])
+        assert result == {"tt0000100": {"1": {"1": "8.1", "2": "8.3"}, "2": {"1": "9.0"}}}
+
+    def test_only_requested_shows_returned(self, tmp_path):
+        cache = make_cache(tmp_path)
+        cache.populate_imdb_bulk(
+            "episode",
+            iter(
+                [
+                    ("tt0000100", "1", "1", "8.1"),
+                    ("tt0000200", "1", "1", "7.0"),
+                ]
+            ),
+        )
+        result = cache.query_imdb_bulk_episodes(["tt0000100"])
+        assert "tt0000200" not in result
+
+    def test_empty_input_returns_empty_dict(self, tmp_path):
+        cache = make_cache(tmp_path)
+        assert cache.query_imdb_bulk_episodes([]) == {}
+
+    def test_chunks_beyond_900_parameter_limit(self, tmp_path):
+        cache = make_cache(tmp_path)
+        parent_ids = [f"tt{i:07d}" for i in range(1801)]
+        rows = [(parent_id, "1", "1", "5.0") for parent_id in parent_ids]
+        cache.populate_imdb_bulk("episode", iter(rows))
+
+        result = cache.query_imdb_bulk_episodes(parent_ids)
+
+        assert len(result) == 1801
+        assert result[parent_ids[899]]["1"]["1"] == "5.0"
+        assert result[parent_ids[900]]["1"]["1"] == "5.0"
+        assert result[parent_ids[1800]]["1"]["1"] == "5.0"
