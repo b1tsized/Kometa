@@ -968,6 +968,14 @@ class Plex(Library):
                 for item in subresults:
                     item.librarySectionID = librarySectionID  # type: ignore[union-attr]
 
+            for item in subresults:
+                # Seed cached_items at listing weight so fetch_item/reload can reuse
+                # this object instead of issuing a redundant per-item fetchItem call.
+                # Never downgrade an item that's already been fully reloaded (True).
+                cached = self.cached_items.get(item.ratingKey)
+                if cached is None or not cached[1]:
+                    self.cached_items[item.ratingKey] = (item, False)
+
             results.extend(subresults)
             container_start += container_size
             logger.ghost(f"Loaded: {total_size if container_start > total_size else container_start}/{total_size}")

@@ -382,6 +382,94 @@ class TestFetchItem:
 
 
 # ═══════════════════════════════════════════════════════════════════════
+# get_all
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class TestGetAll:
+    """get_all() must seed ``cached_items`` for every item it lists, at any
+    builder level, so a later fetch_item()/reload() reuses the listing
+    object instead of issuing a redundant per-item network fetch.  Seeded
+    entries must be ``is_full=False`` (they lack detail fields like labels
+    and collections that only a single-item GET returns) and must never
+    downgrade an entry that's already been fully reloaded.
+    """
+
+    @staticmethod
+    def _mock_listing(plex, items):
+        """Wire the paginated-query internals so get_all() returns ``items``
+        in a single page without touching a real Plex server."""
+        plex.Plex.key = "1"
+        plex.Plex._server.query = MagicMock(return_value=SimpleNamespace(attrib={"totalSize": str(len(items))}))
+        plex.Plex.findItems = MagicMock(return_value=items)
+
+    def test_sub_level_seeds_cached_items_as_not_full(self):
+        items = [make_plex_item(rating_key=rk, type="episode") for rk in (201, 202, 203)]
+        plex = make_plex(_all_items=[])
+        self._mock_listing(plex, items)
+
+        results = plex.get_all(builder_level="episode")
+
+        assert results == items
+        for item in items:
+            assert plex.cached_items[item.ratingKey] == (item, False)
+
+    def test_seeded_item_fetch_issues_no_network_call(self):
+        """Load-bearing: fetch_item() for a rating key seeded by get_all()
+        must not fall through to a network fetchItem call — that redundant
+        per-item request is exactly what Task 7 removes."""
+        item = make_plex_item(rating_key=301, type="episode")
+        plex = make_plex(_all_items=[])
+        self._mock_listing(plex, [item])
+        plex.get_all(builder_level="episode")
+
+        plex.fetchItem = MagicMock()
+        plex.item_reload = MagicMock()
+
+        result = plex.fetch_item(301)
+
+        assert result is item
+        plex.fetchItem.assert_not_called()
+
+    def test_full_entry_is_not_downgraded_by_a_later_listing(self):
+        full_item = make_plex_item(rating_key=401, type="episode")
+        listing_item = make_plex_item(rating_key=401, type="episode")
+        plex = make_plex(cached_items={401: (full_item, True)}, _all_items=[])
+        self._mock_listing(plex, [listing_item])
+
+        plex.get_all(builder_level="episode")
+
+        assert plex.cached_items[401] == (full_item, True)
+
+    def test_reload_force_true_refetches_seeded_item(self):
+        item = make_plex_item(rating_key=501, type="episode")
+        plex = make_plex(_all_items=[])
+        self._mock_listing(plex, [item])
+        plex.get_all(builder_level="episode")
+        assert plex.cached_items[501] == (item, False)
+
+        plex.item_reload = MagicMock()
+        result = plex.reload(item, force=True)
+
+        assert result is item
+        plex.item_reload.assert_called_once_with(item)
+        assert plex.cached_items[501] == (item, True)
+
+    def test_top_level_get_all_still_populates_all_items(self):
+        items = [make_plex_item(rating_key=rk) for rk in (601, 602)]
+        plex = make_plex(_all_items=[])
+        plex.Plex.TYPE = "movie"
+        self._mock_listing(plex, items)
+
+        results = plex.get_all()
+
+        assert results == items
+        assert plex._all_items == items
+        for item in items:
+            assert plex.cached_items[item.ratingKey] == (item, False)
+
+
+# ═══════════════════════════════════════════════════════════════════════
 # item_cache
 # ═══════════════════════════════════════════════════════════════════════
 
