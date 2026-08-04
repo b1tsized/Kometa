@@ -11,7 +11,7 @@ from plexapi.video import Episode, Movie, Season, Show
 from tmdbapis import TMDbException
 from tmdbapis.tmdb import discover_movie_sort_options, discover_tv_sort_options
 
-from modules import anidb, anilist, icheckmovies, imdb, letterboxd, mal, mdblist, mojo, plex, radarr, simkl, sonarr, stevenlu, tautulli, textfile, timings, tmdb, trakt, tvdb, util, yamtrack
+from modules import anidb, anilist, floppy, icheckmovies, imdb, letterboxd, mal, mdblist, mojo, plex, radarr, serializd, simkl, sonarr, stevenlu, tautulli, textfile, timings, tmdb, tracearr, trakt, tvdb, util, yamtrack
 from modules.overlay import Overlay, rating_sources
 from modules.poster import KometaImage
 from modules.request import quote
@@ -29,6 +29,7 @@ advance_show = [
 all_builders = (
     anidb.builders
     + anilist.builders
+    + floppy.builders
     + icheckmovies.builders
     + imdb.builders
     + letterboxd.builders
@@ -37,17 +38,20 @@ all_builders = (
     + plex.builders
     + stevenlu.builders
     + tautulli.builders
+    + tracearr.builders
     + textfile.builders
     + tmdb.builders
     + trakt.builders
     + tvdb.builders
     + yamtrack.builders
+    + serializd.builders
     + mdblist.builders
     + simkl.builders
     + radarr.builders
     + sonarr.builders
 )
 show_only_builders = [
+    *serializd.builders,
     "tmdb_network",
     "tmdb_show",
     "tmdb_show_details",
@@ -99,6 +103,7 @@ summary_details = [
     "tvdb_description",
     "trakt_description",
     "yamtrack_description",
+    "floppy_description",
     "letterboxd_description",
     "icheckmovies_description",
 ]
@@ -508,6 +513,8 @@ custom_sort_builders = [
     "tmdb_airing_today",
     "tmdb_on_the_air",
     "trakt_list",
+    "floppy_list",
+    "floppy_tracked",
     "yamtrack_list",
     "yamtrack_tracked",
     "trakt_watchlist",
@@ -532,6 +539,14 @@ custom_sort_builders = [
     "trakt_watched_monthly",
     "trakt_watched_yearly",
     "trakt_watched_all",
+    "tracearr_history",
+    "tracearr_popular",
+    "tracearr_watched",
+    "tracearr_trending",
+    "tracearr_rewatched",
+    "tracearr_completed",
+    "tracearr_binged",
+    "tracearr_transcoded",
     "tautulli_popular",
     "tautulli_watched",
     "mdblist_list",
@@ -589,6 +604,7 @@ overlay_attributes = (
 parts_collection_valid = (
     [
         "filters",
+        "value_filter",
         "plex_all",
         "plex_search",
         "text_file",
@@ -1124,6 +1140,7 @@ class CollectionBuilder:
         self.has_tmdb_filters = False
         self.has_imdb_filters = False
         self.found_items = []
+        self._found_keys = set()  # ratingKey mirror of found_items for O(1) de-dup; see add_to_collection truncation note
         self.filtered_items = []
         self.filtered_keys = {}
         self.run_again_movies = []
@@ -1551,10 +1568,14 @@ class CollectionBuilder:
                     raise ServiceError(f"{self.Type} Error: '{method_final}' requires Sonarr to be configured")
                 elif not self.library.Tautulli and "tautulli" in method_name:
                     raise ServiceError(f"{self.Type} Error: '{method_final}' requires Tautulli to be configured")
+                elif "tracearr" in method_name and not any(pl_library.Tracearr for pl_library in self.libraries):
+                    raise ServiceError(f"{self.Type} Error: '{method_final}' requires Tracearr to be configured")
                 elif not self.config.MyAnimeList and "mal" in method_name:
                     raise ServiceError(f"{self.Type} Error: '{method_final}'requires MyAnimeList to be configured")
                 elif self.library.is_movie and method_name in show_only_builders:
                     raise BuilderValidationError(f"{self.Type} Error: '{method_final}' attribute only allowed for Show libraries")
+                elif not self.playlist and self.library.is_movie and method_name == "tracearr_binged":
+                    raise BuilderValidationError(f"{self.Type} Error: '{method_final}' attribute only allowed for Show libraries or playlists")
                 elif self.library.is_show and method_name in movie_only_builders:
                     raise BuilderValidationError(f"{self.Type} Error: '{method_final}' attribute only allowed for Movie libraries")
                 elif self.library.is_show and method_name in plex.movie_only_searches:
@@ -1623,6 +1644,8 @@ class CollectionBuilder:
                     self._textfile(method_name, method_data)
                 elif method_name in tautulli.builders:
                     self._tautulli(method_name, method_data)
+                elif method_name in tracearr.builders:
+                    self._tracearr(method_name, method_data)
                 elif method_name in tmdb.builders:
                     self._tmdb(method_name, method_data)
                 elif method_name in trakt.builders or method_name in [
@@ -1632,6 +1655,10 @@ class CollectionBuilder:
                     self._trakt(method_name, method_data)
                 elif method_name in yamtrack.builders:
                     self._yamtrack(method_name, method_data)
+                elif method_name in serializd.builders:
+                    self._serializd(method_name, method_data)
+                elif method_name in floppy.builders:
+                    self._floppy(method_name, method_data)
                 elif method_name in tvdb.builders:
                     self._tvdb(method_name, method_data)
                 elif method_name in mdblist.builders:
@@ -3230,6 +3257,44 @@ class CollectionBuilder:
             final_dict["list_buffer"] = buff
             self.builders.append((method_name, final_dict))
 
+    def _tracearr(self, method_name, method_data):
+        for dict_data in util.parse(self.Type, method_name, method_data, datatype="listdict"):
+            dict_methods = {dm.lower(): dm for dm in dict_data}
+            final_dict = {
+                "list_type": method_name.replace("tracearr_", "", 1),
+                "list_days": util.parse(
+                    self.Type,
+                    "list_days",
+                    dict_data,
+                    datatype="int",
+                    methods=dict_methods,
+                    minimum=1,
+                    default=30,
+                    parent=method_name,
+                ),
+                "list_size": util.parse(
+                    self.Type,
+                    "list_size",
+                    dict_data,
+                    datatype="int",
+                    methods=dict_methods,
+                    minimum=1,
+                    default=10,
+                    parent=method_name,
+                ),
+                "list_minimum": util.parse(
+                    self.Type,
+                    "list_minimum",
+                    dict_data,
+                    datatype="int",
+                    methods=dict_methods,
+                    minimum=0,
+                    default=0,
+                    parent=method_name,
+                ),
+            }
+            self.builders.append((method_name, final_dict))
+
     def _tmdb(self, method_name, method_data):
         if method_name == "tmdb_discover":
             for dict_data in util.parse(self.Type, method_name, method_data, datatype="listdict"):
@@ -3428,6 +3493,28 @@ class CollectionBuilder:
             if description:
                 self.summaries[method_name] = description
 
+    def _serializd(self, method_name, method_data):
+        if self.config.Serializd is None:
+            raise BuilderValidationError(f"{self.Type} Error: serializd attribute not found in config")
+        for value in self.config.Serializd.validate_builder(method_name, method_data):
+            self.builders.append((method_name, value))
+
+    def _floppy(self, method_name, method_data):
+        if self.config.Floppy is None:
+            raise BuilderValidationError(f"{self.Type} Error: floppy attribute not found in config")
+        if method_name == "floppy_tracked":
+            self.builders.append((method_name, self.config.Floppy.validate_tracked(self.Type, method_data, self.library.is_movie if not self.playlist else None)))
+            return
+        for floppy_list in self.config.Floppy.validate_lists(self.Type, method_data):
+            self.builders.append(("floppy_list", floppy_list))
+            if method_name.endswith("_details") or floppy_list["sync_tags"]:
+                description, tags = self.config.Floppy.get_list_details(floppy_list)
+                if method_name.endswith("_details") and description:
+                    self.summaries[method_name] = description
+                if floppy_list["sync_tags"] and tags:
+                    item_labels = self.item_details.setdefault("item_label", [])
+                    item_labels.extend(tag for tag in tags if tag not in item_labels)
+
     def _tvdb(self, method_name, method_data):
         values = util.get_list(method_data) or []
         if method_name.endswith("_details"):
@@ -3533,6 +3620,24 @@ class CollectionBuilder:
             ids = self.library.get_rating_keys(method, value, self.playlist)
         elif "tautulli" in method:
             ids = self.library.Tautulli.get_rating_keys(value, self.playlist)
+        elif "tracearr" in method:
+            if self.playlist:
+                ids = []
+                connectors = {}
+                for pl_library in self.libraries:
+                    connector = pl_library.Tracearr
+                    if not connector:
+                        continue
+                    server_key = (connector.api, connector.server_id)
+                    connectors[server_key] = connector
+                if len(connectors) > 1:
+                    raise Failed("Tracearr Error: Playlist builders can only combine libraries from one Plex server")
+                for connector in connectors.values():
+                    machine_id = connector.library.PlexServer.machineIdentifier
+                    server_libraries = [library for library in self.libraries if library.PlexServer.machineIdentifier == machine_id]
+                    ids.extend(connector.get_rating_keys(value, is_playlist=True, libraries=server_libraries))
+            else:
+                ids = self.library.Tracearr.get_rating_keys(value)
         elif "anidb" in method:
             anidb_ids = self.config.AniDB.get_anidb_ids(method, value)
             ids = self.config.Convert.anidb_to_ids(anidb_ids, self.library)
@@ -3578,6 +3683,15 @@ class CollectionBuilder:
                     ids.extend(self.config.Convert.myanimelist_to_ids(mal_ids, self.library))
             else:
                 ids = self.config.YamTrack.get_ids(method, value, self.library.is_movie if not self.playlist else None)
+        elif "serializd" in method:
+            ids = self.config.Serializd.get_builder_ids(method, value)
+        elif "floppy" in method:
+            if method == "floppy_tracked":
+                ids, mal_ids = self.config.Floppy.get_tracked_ids(value, self.library.is_movie if not self.playlist else None)
+                if mal_ids:
+                    ids.extend(self.config.Convert.myanimelist_to_ids(mal_ids, self.library))
+            else:
+                ids = self.config.Floppy.get_ids(value, self.library.is_movie if not self.playlist else None)
         elif "radarr" in method:
             ids = self.library.Radarr.get_tmdb_ids(method, value)
         elif "sonarr" in method:
@@ -3766,7 +3880,7 @@ class CollectionBuilder:
                                 try:
                                     season_obj = show_item.season(season=int(season_num))
                                     if self.playlist or self.builder_level == "episode":
-                                        items.extend(season_obj.episodes())
+                                        items.extend(pl_library.cached_item_subitems(season_obj, "episodes"))
                                     else:
                                         items.append(season_obj)
                                 except NotFound:
@@ -3822,9 +3936,9 @@ class CollectionBuilder:
                                             if self.builder_level == "episode" and isinstance(item, Show):
                                                 if tvdb_season is not None:
                                                     item = item.season(season=tvdb_season)
-                                                rating_keys.extend([k.ratingKey for k in item.episodes()])  # type: ignore[union-attr]
+                                                rating_keys.extend([k.ratingKey for k in self.library.cached_item_subitems(item, "episodes")])
                                             elif self.builder_level == "season" and isinstance(item, Show):
-                                                rating_keys.extend([k.ratingKey for k in item.seasons()])  # type: ignore[union-attr]
+                                                rating_keys.extend([k.ratingKey for k in self.library.cached_item_subitems(item, "seasons")])
                                         except Failed as e:
                                             logger.error(e)
                                 else:
@@ -3838,10 +3952,8 @@ class CollectionBuilder:
                             continue
                         try:
                             item = self.library.fetch_item(rk)
-                            if self.playlist and isinstance(item, Show):
-                                items.extend(item.episodes())
-                            elif self.playlist and isinstance(item, Season):
-                                items.extend(item.episodes())
+                            if self.playlist and isinstance(item, (Show, Season)):
+                                items.extend(self.library.cached_item_subitems(item, "episodes"))
                             elif self.builder_level == "movie" and not isinstance(item, Movie):
                                 logger.info(f"Item: {item} is not an Movie")
                             elif self.builder_level == "show" and not isinstance(item, Show):
@@ -3881,7 +3993,7 @@ class CollectionBuilder:
             if not isinstance(item, (Movie, Show, Season, Episode, Artist, Album, Track)):
                 logger.error(f"{self.Type} Error: Item: {item} is an invalid type")
                 continue
-            if item not in self.found_items:
+            if item.ratingKey not in self._found_keys:
                 if item.ratingKey in self.filtered_keys:
                     if self.details["show_filtered"] is True:
                         logger.info(f"{name} {self.Type} | X | {self.filtered_keys[item.ratingKey]}")
@@ -3889,6 +4001,7 @@ class CollectionBuilder:
                     current_title = util.item_title(item)
                     if self.check_filters(item, f"{(' ' * (max_length - len(str(i))))}{i}/{total}") and self.check_value_filter(item):
                         self.found_items.append(item)
+                        self._found_keys.add(item.ratingKey)
                         if self.details["show_unfiltered"] is True:
                             logger.info(f"{name} {self.Type} | = | {current_title}")
                     else:
@@ -4223,29 +4336,35 @@ class CollectionBuilder:
                         final_values.append(value)
             else:
                 final_values = util.get_list(data, trim=False) or []
-            search_choices, names = self.library.get_search_choices(attribute, title=not plex_search, libtype=plex_search_type)
+            is_plex_search_language = plex_search and attribute in ("audio_language", "subtitle_language")
+            search_choices, names = ({}, []) if is_plex_search_language else self.library.get_search_choices(attribute, title=not plex_search, libtype=plex_search_type)
             valid_list = []
             for fvalue in final_values:
-                if str(fvalue) in search_choices or str(fvalue).lower() in search_choices:
+                if is_plex_search_language:
+                    variants = self.library.get_language_search_values(attribute, str(fvalue).lower())
+                    if variants:
+                        valid_list.extend((fvalue, variant) for variant in variants)
+                        continue
+                elif str(fvalue) in search_choices or str(fvalue).lower() in search_choices:
                     valid_value = search_choices[str(fvalue) if str(fvalue) in search_choices else str(fvalue).lower()]
                     valid_list.append((fvalue, valid_value) if plex_search else valid_value)
-                else:
-                    actor_id = None
-                    if attribute in ["actor", "director", "producer", "writer"]:
-                        actor_id = self.library.get_actor_id(fvalue)
-                        if actor_id:
-                            if plex_search:
-                                valid_list.append((fvalue, actor_id))
-                            else:
-                                valid_list.append(actor_id)
-                    if not actor_id:
-                        error = f"Plex Error: {attribute}: {fvalue} not found"
-                        if self.details["show_options"]:
-                            error += f"\nOptions: {names}"
-                        if validate:
-                            raise FilterFailed(error)
-                        elif not self.ignore_blank_results:
-                            logger.error(error)
+                    continue
+                actor_id = None
+                if attribute in ["actor", "director", "producer", "writer"]:
+                    actor_id = self.library.get_actor_id(fvalue)
+                    if actor_id:
+                        if plex_search:
+                            valid_list.append((fvalue, actor_id))
+                        else:
+                            valid_list.append(actor_id)
+                if not actor_id:
+                    error = f"Plex Error: {attribute}: {fvalue} not found"
+                    if self.details["show_options"]:
+                        error += f"\nOptions: {names}"
+                    if validate:
+                        raise FilterFailed(error)
+                    elif not self.ignore_blank_results:
+                        logger.error(error)
             return valid_list
         elif attribute in date_attributes and modifier in [".before", ".after"]:
             try:
@@ -4350,6 +4469,12 @@ class CollectionBuilder:
         for i, item in enumerate(self.found_items, 1):
             if self.limit and amount_added + self.beginning_count - len([r for _, r in self.remove_item_map.items() if r is not None]) >= self.limit:
                 logger.info(f"{self.Type} Limit reached")
+                # NOTE: this truncates found_items but not _found_keys, so the set can hold ratingKeys
+                # no longer present in the list. That's safe today: add_to_collection runs once, after all
+                # filter_and_save_items calls for this builder (each collection/playlist/overlay gets a
+                # fresh CollectionBuilder), so _found_keys is never consulted again for this instance. If
+                # filter_and_save_items is ever called again on this builder after this point, _found_keys
+                # must be rebuilt from found_items here (e.g. self._found_keys = {i.ratingKey for i in self.found_items}).
                 self.found_items = self.found_items[: i - 1]
                 break
             current_operation = "=" if item.ratingKey in collection_item_keys else "+"
@@ -4765,14 +4890,19 @@ class CollectionBuilder:
             logger.warning(f"TMDb Warning: unable to load {item_type} TMDb ID {tmdb_id}; skipping item: {e}")
 
     def _batch_item_label_edits(self, label_edits):
+        # Thin wrapper kept for call-site compatibility with upstream #3435; grouping logic now shared with genre via _batch_item_tag_edits.
+        self._batch_item_tag_edits("label", label_edits)
+
+    def _batch_item_tag_edits(self, attr, tag_edits):
+        # Same per-library/per-type grouping upstream #3435 built for labels, generalized so genre batching gets the same mixed-library/mixed-type safety.
         libraries = []
         for library in self.libraries or [self.library]:
             if all(library is not current for current in libraries):
                 libraries.append(library)
 
-        for operation, edits in label_edits.items():
+        for operation, edits in tag_edits.items():
             remove = operation == "remove"
-            for label, items in edits.items():
+            for tag, items in edits.items():
                 grouped_items = {}
                 fallback_items = []
                 for item in items:
@@ -4794,20 +4924,64 @@ class CollectionBuilder:
                 for (library_index, _), edit_items in grouped_items.items():
                     library = libraries[library_index]
                     batch_size = library.plex_bulk_edit_batch_size or len(edit_items)
-                    logger.info(f"Plex Label Update: {'Removing' if remove else 'Adding'} {label} {'from' if remove else 'to'} {len(edit_items)} Item{'s' if len(edit_items) != 1 else ''}")
+                    logger.info(f"Plex {attr.title()} Update: {'Removing' if remove else 'Adding'} {tag} {'from' if remove else 'to'} {len(edit_items)} Item{'s' if len(edit_items) != 1 else ''}")
                     for i in range(0, len(edit_items), batch_size):
                         batch_items = edit_items[i : i + batch_size]
                         library.Plex.batchMultiEdits(batch_items)
-                        library.Plex.editTags("label", label, remove=remove)
+                        library.Plex.editTags(attr, tag, remove=remove)
                         library._save_multi_edits_with_retry()
                         for item in batch_items:
                             library.cached_items.pop(item.ratingKey, None)
 
                 for item in fallback_items:
-                    logger.warning(f"Plex Warning: Unable to batch label update for {util.item_title(item)}; using an individual edit")
-                    self.library.tag_edit(item, "label", label, remove=remove)
+                    logger.warning(f"Plex Warning: Unable to batch {attr} update for {util.item_title(item)}; using an individual edit")
+                    self.library.tag_edit(item, attr, tag, remove=remove)
                     for library in libraries:
                         library.cached_items.pop(item.ratingKey, None)
+
+    def _batch_item_field_edits(self, field_edits):
+        # Same per-library/per-type grouping as _batch_item_tag_edits, for the single-value fields (item_critic/audience/user_rating) gains-clean batches.
+        libraries = []
+        for library in self.libraries or [self.library]:
+            if all(library is not current for current in libraries):
+                libraries.append(library)
+
+        for plex_attr, (value, items) in field_edits.items():
+            grouped_items = {}
+            fallback_items = []
+            for item in items:
+                section_id = getattr(item, "librarySectionID", None)
+                item_type = getattr(item, "type", None)
+                matching_library_index = None
+                if len(libraries) == 1 and section_id is None:
+                    matching_library_index = 0
+                else:
+                    for library_index, library in enumerate(libraries):
+                        if str(getattr(library.Plex, "key", "")) == str(section_id):
+                            matching_library_index = library_index
+                            break
+                if matching_library_index is not None:
+                    grouped_items.setdefault((matching_library_index, item_type), []).append(item)
+                else:
+                    fallback_items.append(item)
+
+            for (library_index, _), edit_items in grouped_items.items():
+                library = libraries[library_index]
+                batch_size = library.plex_bulk_edit_batch_size or len(edit_items)
+                logger.info(f"Plex Field Update: Setting {plex_attr} to {value} for {len(edit_items)} Item{'s' if len(edit_items) != 1 else ''}")
+                for i in range(0, len(edit_items), batch_size):
+                    batch_items = edit_items[i : i + batch_size]
+                    library.Plex.batchMultiEdits(batch_items)
+                    library.Plex.editField(plex_attr, value)
+                    library._save_multi_edits_with_retry()
+                    for item in batch_items:
+                        library.cached_items.pop(item.ratingKey, None)
+
+            for item in fallback_items:
+                logger.warning(f"Plex Warning: Unable to batch field update for {util.item_title(item)}; using an individual edit")
+                item.editField(plex_attr, value)
+                for library in libraries:
+                    library.cached_items.pop(item.ratingKey, None)
 
     def update_item_details(self):
         logger.info("")
@@ -4823,6 +4997,7 @@ class CollectionBuilder:
         sync_genres = self.item_details["item_genre.sync"] if "item_genre.sync" in self.item_details else None
 
         label_edits = {"add": {}, "remove": {}}
+        genre_edits = {"add": {}, "remove": {}}
         if "non_item_remove_label" in self.item_details:
             rk_compare = {item.ratingKey for item in self.items}
             for non_item in self.library.search(label=self.item_details["non_item_remove_label"], libtype=self.builder_level):
@@ -4837,6 +5012,13 @@ class CollectionBuilder:
 
         tmdb_paths = []
         tvdb_paths = []
+        # Label/genre edits for every item are deferred and batched once after the loop instead of one edit_tags() call per item.
+        # item_critic/audience/user_rating each set one fixed value for the whole collection, so items needing the change can be batched the same way.
+        rating_targets = {}
+        for _rating in ["item_critic_rating", "item_audience_rating", "item_user_rating"]:
+            if _rating in self.item_details:
+                rating_targets[plex.attribute_translation[_rating[5:]]] = (_rating, self.item_details[_rating])
+        rating_batch_items = {}
         for item in self.items:
             item = self.library.reload(item)
             current_labels = [la.tag for la in self.library.item_labels(item)]
@@ -4855,7 +5037,21 @@ class CollectionBuilder:
                     display.append(f"-{', -'.join(item_remove_tags)}")
                 if display:
                     logger.info(f"{item.title[:25]:<25} | Label | {', '.join(display)}")
-            self.library.edit_tags("genre", item, add_tags=add_genres, remove_tags=remove_genres, sync_tags=sync_genres)
+
+            if add_genres or remove_genres or sync_genres is not None:
+                current_genres = [ge.tag for ge in getattr(item, "genres", [])]
+                item_add_genres = [tag for tag in (add_genres or []) + (sync_genres or []) if tag not in current_genres]
+                item_remove_genres = [tag for tag in current_genres if (sync_genres is not None and tag not in (sync_genres or [])) or tag in (remove_genres or [])]
+                for operation, tags in [("add", item_add_genres), ("remove", item_remove_genres)]:
+                    for tag in tags:
+                        genre_edits[operation].setdefault(tag, []).append(item)
+                display = []
+                if item_add_genres:
+                    display.append(f"+{', +'.join(item_add_genres)}")
+                if item_remove_genres:
+                    display.append(f"-{', -'.join(item_remove_genres)}")
+                if display:
+                    logger.info(f"{item.title[:25]:<25} | Genre | {', '.join(display)}")
             if "item_edition" in self.item_details and getattr(item, "editionTitle", None) != self.item_details["item_edition"]:
                 if hasattr(item, "editEditionTitle"):
                     try:
@@ -4865,13 +5061,13 @@ class CollectionBuilder:
                         logger.error(f"Plex Error: Edition update failed for {item.title}: {e}")
                 else:
                     logger.error(f"Plex Error: Edition cannot be edited on {item.title}")
-            for _rating in ["item_critic_rating", "item_audience_rating", "item_user_rating"]:
-                if _rating in self.item_details:
-                    plex_attr = plex.attribute_translation[_rating[5:]]
-                    current_rating = getattr(item, plex_attr)
-                    if current_rating != self.item_details[_rating]:
-                        item.editField(plex_attr, self.item_details[_rating])
-                        logger.info(f"{item.title[:25]:<25} | {_rating[5:].replace('_', ' ').title()} | {self.item_details[_rating]}")
+
+            for plex_attr, (_rating, target_rating) in rating_targets.items():
+                current_rating = getattr(item, plex_attr)
+                if current_rating != target_rating:
+                    rating_batch_items.setdefault(plex_attr, []).append(item)
+                    logger.info(f"{item.title[:25]:<25} | {_rating[5:].replace('_', ' ').title()} | {target_rating}")
+
             path = None
             if (
                 "item_radarr_tag" in self.item_details
@@ -4943,6 +5139,10 @@ class CollectionBuilder:
                 item.analyze()
 
         self._batch_item_label_edits(label_edits)
+        self._batch_item_tag_edits("genre", genre_edits)
+        field_edits = {plex_attr: (rating_targets[plex_attr][1], batch_items) for plex_attr, batch_items in rating_batch_items.items() if batch_items}
+        if field_edits:
+            self._batch_item_field_edits(field_edits)
 
         if self.library.Radarr and tmdb_paths:
             try:
@@ -5028,6 +5228,8 @@ class CollectionBuilder:
             summary = ("trakt_list_details", self.summaries["trakt_list_details"])
         elif "yamtrack_list_details" in self.summaries:
             summary = ("yamtrack_list_details", self.summaries["yamtrack_list_details"])
+        elif "floppy_list_details" in self.summaries:
+            summary = ("floppy_list_details", self.summaries["floppy_list_details"])
         elif "tmdb_list_details" in self.summaries:
             summary = ("tmdb_list_details", self.summaries["tmdb_list_details"])
         elif "tvdb_list_details" in self.summaries:

@@ -15,6 +15,7 @@ from plexapi.exceptions import NotFound
 
 import modules.builder as builder_module
 from modules.builder import CollectionBuilder, custom_sort_builders, parts_collection_valid
+from modules.util import Failed
 from tests.conftest import FakeLogger
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -77,6 +78,10 @@ class FakeTVDbLibrary:
             raise AssertionError(f"Unexpected rating key: {rating_key}")
         return self._show_item
 
+    def cached_item_subitems(self, item, method_name):
+        # Mirrors the real Plex.cached_item_subitems() contract (modules/plex.py) without the memoization - these tests don't depend on cache identity, just the same seasons()/episodes() results.
+        return list(getattr(item, method_name)())
+
 
 # ═══════════════════════════════════════════════════════════════════════
 # Helpers
@@ -101,6 +106,7 @@ def make_builder(**attrs) -> CollectionBuilder:
         "details": {"show_filtered": False, "show_unfiltered": False, "only_filter_missing": False},
         "filtered_keys": {},
         "found_items": [],
+        "_found_keys": set(),
         "do_report": False,
         "obj": None,
         "name": "Test Collection",
@@ -148,6 +154,13 @@ def test_letterboxd_discovery_builders_support_custom_sort(method):
     assert method in custom_sort_builders
 
 
+@pytest.mark.parametrize("method", ["tracearr_binged", "tracearr_transcoded"])
+def test_tracearr_activity_builders_support_custom_sort(method):
+    assert method in builder_module.tracearr.builders
+    assert method in custom_sort_builders
+    assert method in builder_module.playlist_attributes
+
+
 # ═══════════════════════════════════════════════════════════════════════
 # _find_plex_keys
 # ═══════════════════════════════════════════════════════════════════════
@@ -178,6 +191,110 @@ class TestFindPlexKeys:
         library.plex_map = {}
         builder = make_builder(libraries=[library], builder_level="movie")
         assert builder._find_plex_keys("unknown://id") is None
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# validate_attribute — audio_language / subtitle_language
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class FakeLangLibrary:
+    """Stands in for the Plex library used by validate_attribute's language handling."""
+
+    def __init__(self, language_map, search_choices=None, names=None):
+        # language_map: {"audio_language": {"es": ["es-419", "spa"]}, ...}
+        self.language_map = language_map
+        self.search_choices = search_choices or {}
+        self.names = names or {}
+        self.get_tags_calls = []
+        self.get_search_choices_calls = []
+
+    def get_search_choices(self, attribute, title=True, name_pairs=False, libtype=None):
+        self.get_search_choices_calls.append(attribute)
+        return self.search_choices.get(attribute, {}), self.names.get(attribute, [])
+
+    def get_language_search_values(self, attribute, code):
+        self.get_tags_calls.append((attribute, code))
+        return self.language_map.get(attribute, {}).get(code, [])
+
+
+def make_lang_builder(library, **attrs) -> CollectionBuilder:
+    defaults = {"details": {"show_options": False}, "ignore_blank_results": False}
+    defaults.update(attrs)
+    return make_builder(library=library, **defaults)
+
+
+class TestValidateAttributeLanguage:
+    def test_expands_base_code_to_every_library_variant_for_plex_search(self):
+        library = FakeLangLibrary({"audio_language": {"es": ["es-419", "es-MX", "spa"]}})
+        builder = make_lang_builder(library)
+        result = builder.validate_attribute("audio_language", "", "audio_language", "es", True, plex_search=True)
+        assert result == [("es", "es-419"), ("es", "es-MX"), ("es", "spa")]
+
+    def test_does_not_call_the_uncached_get_search_choices_for_plex_search_language(self):
+        """The generic (uncached) listFilterChoices lookup must be skipped entirely for
+        audio_language/subtitle_language under plex_search — get_language_search_values (cached)
+        is the only choices lookup that should fire."""
+        library = FakeLangLibrary({"audio_language": {"es": ["es-419"], "en": ["en-US"]}})
+        builder = make_lang_builder(library)
+        builder.validate_attribute("audio_language", "", "audio_language", ["es", "en"], True, plex_search=True)
+        assert library.get_search_choices_calls == []
+
+    def test_subtitle_language_uses_its_own_cache_key(self):
+        library = FakeLangLibrary({"subtitle_language": {"fr": ["fr-CA", "fre"]}})
+        builder = make_lang_builder(library)
+        result = builder.validate_attribute("subtitle_language", "", "subtitle_language", "fr", True, plex_search=True)
+        assert result == [("fr", "fr-CA"), ("fr", "fre")]
+        assert library.get_tags_calls == [("subtitle_language", "fr")]
+
+    def test_is_case_insensitive(self):
+        library = FakeLangLibrary({"audio_language": {"es": ["es-419"]}})
+        builder = make_lang_builder(library)
+        result = builder.validate_attribute("audio_language", "", "audio_language", "ES", True, plex_search=True)
+        assert result == [("ES", "es-419")]
+
+    def test_exact_locale_value_passes_through_as_a_single_variant(self):
+        """When the library resolves a code to a single exact variant (e.g. the user configured
+        the specific locale "es-419" rather than the base "es"), only that variant is used."""
+        library = FakeLangLibrary({"audio_language": {"es-419": ["es-419"]}})
+        builder = make_lang_builder(library)
+        result = builder.validate_attribute("audio_language", "", "audio_language", "es-419", True, plex_search=True)
+        assert result == [("es-419", "es-419")]
+
+    def test_multiple_configured_languages_each_expand_independently(self):
+        library = FakeLangLibrary({"audio_language": {"es": ["es-419", "spa"], "en": ["en-US"]}})
+        builder = make_lang_builder(library)
+        result = builder.validate_attribute("audio_language", "", "audio_language", ["es", "en"], True, plex_search=True)
+        assert result == [("es", "es-419"), ("es", "spa"), ("en", "en-US")]
+
+    def test_raises_filter_failed_when_language_not_present_in_library(self):
+        library = FakeLangLibrary({"audio_language": {}})
+        builder = make_lang_builder(library)
+        with pytest.raises(builder_module.FilterFailed):
+            builder.validate_attribute("audio_language", "", "audio_language", "zh", True, plex_search=True)
+
+    def test_logs_instead_of_raising_when_validate_is_false_and_ignoring_blank_results(self, monkeypatch):
+        monkeypatch.setattr(builder_module, "logger", FakeLogger())
+        library = FakeLangLibrary({"audio_language": {}})
+        builder = make_lang_builder(library, ignore_blank_results=True)
+        result = builder.validate_attribute("audio_language", "", "audio_language", "zh", False, plex_search=True)
+        assert result == []
+
+    def test_non_plex_search_path_is_unaffected_and_uses_exact_choices_only(self):
+        """The filters: (client-side) path doesn't go through get_language_search_values."""
+        library = FakeLangLibrary({"audio_language": {"es": ["es-419"]}}, search_choices={"audio_language": {"es-419": "es-419"}})
+        builder = make_lang_builder(library)
+        result = builder.validate_attribute("audio_language", "", "audio_language", "es-419", True, plex_search=False)
+        assert result == ["es-419"]
+        assert library.get_tags_calls == []
+
+    def test_regex_on_plex_search_language_matches_against_the_raw_locale_tagged_key(self):
+        """The .regex branch only ever reads names (title, key) pairs, never a stripped value,
+        so a locale-tagged key like "es-ES" is returned as-is rather than normalized to "es"."""
+        library = FakeLangLibrary({}, names={"audio_language": [("Spanish", "es-ES")]})
+        builder = make_lang_builder(library)
+        result = builder.validate_attribute("audio_language", ".regex", "audio_language", "Span", True, plex_search=True)
+        assert result == [("Spanish", "es-ES")]
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -282,6 +399,70 @@ class TestFilterAndSaveItems:
         assert "2 Unique Episodes Kept" in logger.info_messages
         assert builder.found_items == [ep1, ep2]
 
+    def test_preserves_first_seen_order_across_overlapping_batches(self, monkeypatch):
+        """Regression test for the ratingKey-set de-dup (GitHub issue #9): the O(n^2)
+        `item not in self.found_items` scan and the O(1) `item.ratingKey not in
+        self._found_keys` replacement must produce identical first-seen order, since
+        add_to_collection later truncates found_items *by index* for size-limited
+        collections/playlists."""
+        logger = FakeLogger()
+        monkeypatch.setattr(builder_module, "logger", logger)
+        monkeypatch.setattr(builder_module, "Episode", FakeEpisode)
+        monkeypatch.setattr(builder_module.util, "item_title", lambda item: item.title)
+        ep1 = FakeEpisode(201, "Episode 1")
+        ep2 = FakeEpisode(202, "Episode 2")
+        ep3 = FakeEpisode(203, "Episode 3")
+        builder = _episode_builder(
+            FakeTVDbLibrary(
+                FakeShow(
+                    "Example Show",
+                    seasons={2: FakeSeason([ep1, ep2])},
+                    episodes={(2, 1): ep1, (2, 3): ep3},
+                )
+            )
+        )
+        # Batch 1 (e.g. a "tvdb_season" builder): introduces ep1, ep2.
+        builder.filter_and_save_items([("383275_2", "tvdb_season")])
+        # Batch 2 (e.g. a following "tvdb_episode" builder in the same collection):
+        # re-encounters ep1 and introduces ep3. filter_and_save_items is called once
+        # per (method, value) builder entry against the same CollectionBuilder, so
+        # found_items must accumulate in first-seen order across calls.
+        builder.filter_and_save_items([("383275_2_1", "tvdb_episode"), ("383275_2_3", "tvdb_episode")])
+        assert builder.found_items == [ep1, ep2, ep3]
+
+    def test_dedup_pass_never_invokes_item_eq(self, monkeypatch):
+        """The optimisation itself: a plain list-contents assertion would pass against
+        the old `item not in self.found_items` scan too. This test instead counts
+        __eq__ invocations during the de-dup pass and asserts there are none, so it
+        fails if a future edit reverts to comparing item objects instead of ratingKeys."""
+        logger = FakeLogger()
+        monkeypatch.setattr(builder_module, "logger", logger)
+        monkeypatch.setattr(builder_module, "Episode", FakeEpisode)
+        monkeypatch.setattr(builder_module.util, "item_title", lambda item: item.title)
+
+        eq_calls = []
+
+        class CountingEqEpisode(FakeEpisode):
+            def __eq__(self, other):
+                eq_calls.append((self.ratingKey, getattr(other, "ratingKey", None)))
+                return self.ratingKey == getattr(other, "ratingKey", None)
+
+            def __hash__(self):
+                return hash(self.ratingKey)
+
+        ep1 = CountingEqEpisode(201, "Episode 1")
+        ep2 = CountingEqEpisode(202, "Episode 2")
+        # ep1/ep2 repeated within a single season's episode list forces the de-dup
+        # check to run against a non-empty found_items/found-keys collection more
+        # than once, which is exactly the case the old O(n^2) scan would call
+        # __eq__ for.
+        builder = _episode_builder(FakeTVDbLibrary(FakeShow("Example Show", seasons={2: FakeSeason([ep1, ep2, ep1, ep2])})))
+
+        builder.filter_and_save_items([("383275_2", "tvdb_season")])
+
+        assert builder.found_items == [ep1, ep2]
+        assert eq_calls == []
+
 
 # ═══════════════════════════════════════════════════════════════════════
 # _log_episode_count
@@ -328,6 +509,9 @@ class TestTextfile:
 
     def test_is_allowed_for_episode_or_season_collections(self):
         assert "text_file" in parts_collection_valid
+
+    def test_value_filter_is_allowed_for_episode_overlays(self):
+        assert "value_filter" in parts_collection_valid
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -552,6 +736,104 @@ class TestTvdbOutageResilience:
 
 
 # ═══════════════════════════════════════════════════════════════════════
+# update_item_details — rating batching
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class TestRatingBatching:
+    # Rating batching goes through the same per-library/per-type grouping as label batching (see TestBatchedItemLabels
+    # / BatchLabelLibrary), so mixed-library playlists route through the right library's Plex connection.
+    @staticmethod
+    def _library(section_id=1):
+        return SimpleNamespace(
+            name="Test Library",
+            Plex=SimpleNamespace(key=section_id, batchMultiEdits=MagicMock(), editField=MagicMock()),
+            plex_bulk_edit_batch_size=None,
+            cached_items={},
+            _save_multi_edits_with_retry=MagicMock(),
+            reload=lambda item: item,
+            item_labels=lambda item: [],
+            show_rating_key_map={},
+            movie_rating_key_map={},
+            is_movie=True,
+            is_show=False,
+            Radarr=None,
+            Sonarr=None,
+        )
+
+    def test_only_items_needing_change_are_batched(self, monkeypatch):
+        monkeypatch.setattr(builder_module, "logger", FakeLogger())
+        library = self._library()
+        needs_change = SimpleNamespace(ratingKey=1, title="Needs Change", rating=None, librarySectionID=1, type="movie")
+        already_set = SimpleNamespace(ratingKey=2, title="Already Set", rating=5.5, librarySectionID=1, type="movie")
+        builder = make_builder(
+            library=library,
+            libraries=[library],
+            items=[needs_change, already_set],
+            item_details={"item_critic_rating": 5.5},
+        )
+
+        builder.update_item_details()
+
+        library.Plex.batchMultiEdits.assert_called_once_with([needs_change])
+        library.Plex.editField.assert_called_once_with("rating", 5.5)
+        library._save_multi_edits_with_retry.assert_called_once()
+
+    def test_multiple_rating_attrs_batched_separately(self, monkeypatch):
+        monkeypatch.setattr(builder_module, "logger", FakeLogger())
+        library = self._library()
+        item = SimpleNamespace(ratingKey=1, title="Example", rating=None, userRating=None, librarySectionID=1, type="movie")
+        builder = make_builder(
+            library=library,
+            libraries=[library],
+            items=[item],
+            item_details={"item_critic_rating": 5.5, "item_user_rating": 7.0},
+        )
+
+        builder.update_item_details()
+
+        assert library.Plex.editField.call_args_list == [
+            (("rating", 5.5),),
+            (("userRating", 7.0),),
+        ]
+        assert library._save_multi_edits_with_retry.call_count == 2
+
+    def test_no_items_need_change_skips_batch_call(self, monkeypatch):
+        monkeypatch.setattr(builder_module, "logger", FakeLogger())
+        library = self._library()
+        item = SimpleNamespace(ratingKey=1, title="Already Set", rating=5.5, librarySectionID=1, type="movie")
+        builder = make_builder(
+            library=library,
+            libraries=[library],
+            items=[item],
+            item_details={"item_critic_rating": 5.5},
+        )
+
+        builder.update_item_details()
+
+        library.Plex.batchMultiEdits.assert_not_called()
+        library.Plex.editField.assert_not_called()
+
+    def test_separates_playlist_libraries_for_ratings(self, monkeypatch):
+        monkeypatch.setattr(builder_module, "logger", FakeLogger())
+        first_library = self._library(section_id=1)
+        second_library = self._library(section_id=2)
+        first_item = SimpleNamespace(ratingKey=1, title="First", rating=None, librarySectionID=1, type="movie")
+        second_item = SimpleNamespace(ratingKey=2, title="Second", rating=None, librarySectionID=2, type="movie")
+        builder = make_builder(
+            library=first_library,
+            libraries=[first_library, second_library],
+            items=[first_item, second_item],
+            item_details={"item_critic_rating": 5.5},
+        )
+
+        builder.update_item_details()
+
+        first_library.Plex.batchMultiEdits.assert_called_once_with([first_item])
+        second_library.Plex.batchMultiEdits.assert_called_once_with([second_item])
+
+
+# ═══════════════════════════════════════════════════════════════════════
 # delete
 # ═══════════════════════════════════════════════════════════════════════
 
@@ -619,6 +901,70 @@ class TestDelete:
 # ═══════════════════════════════════════════════════════════════════════
 # gather_ids
 # ═══════════════════════════════════════════════════════════════════════
+
+
+class TestGatherIds:
+    def test_dispatches_tracearr_builder(self):
+        tracearr = MagicMock()
+        tracearr.get_rating_keys.return_value = [(101, "ratingKey")]
+        library = SimpleNamespace(Tracearr=tracearr)
+        builder = make_builder(
+            config=SimpleNamespace(Cache=None),
+            library=library,
+            libraries=[library],
+            playlist=False,
+            details={"cache_builders": 0},
+        )
+        value = {"list_type": "history", "list_days": 30, "list_size": 10, "list_minimum": 0}
+
+        assert builder.gather_ids("tracearr_history", value) == [(101, "ratingKey")]
+        tracearr.get_rating_keys.assert_called_once_with(value)
+
+    def test_playlist_queries_tracearr_server_once_for_movie_and_show_libraries(self):
+        first_connector = MagicMock(api="http://tracearr/api/v1/public", server_id="tracearr-server-1")
+        first_connector.get_rating_keys.return_value = [(101, "tmdb")]
+        first_server = SimpleNamespace(machineIdentifier="plex-server-1")
+        first_connector.library = SimpleNamespace(PlexServer=first_server)
+
+        movie_library = SimpleNamespace(Tracearr=first_connector, PlexServer=first_server)
+        show_library = SimpleNamespace(Tracearr=first_connector, PlexServer=first_server)
+        libraries = [movie_library, show_library]
+        builder = make_builder(
+            config=SimpleNamespace(Cache=None),
+            library=movie_library,
+            libraries=libraries,
+            playlist=True,
+            details={"cache_builders": 0},
+        )
+        value = {"list_type": "history", "list_days": 30, "list_size": 10, "list_minimum": 0}
+
+        assert builder.gather_ids("tracearr_history", value) == [(101, "tmdb")]
+        first_connector.get_rating_keys.assert_called_once_with(value, is_playlist=True, libraries=[movie_library, show_library])
+
+    def test_playlist_rejects_multiple_tracearr_servers(self):
+        first_server = SimpleNamespace(machineIdentifier="plex-server-1")
+        first_connector = MagicMock(api="http://tracearr/api/v1/public", server_id="tracearr-server-1")
+        first_connector.library = SimpleNamespace(PlexServer=first_server)
+        second_server = SimpleNamespace(machineIdentifier="plex-server-2")
+        second_connector = MagicMock(api="http://tracearr/api/v1/public", server_id="tracearr-server-2")
+        second_connector.library = SimpleNamespace(PlexServer=second_server)
+        libraries = [
+            SimpleNamespace(Tracearr=first_connector, PlexServer=first_server),
+            SimpleNamespace(Tracearr=second_connector, PlexServer=second_server),
+        ]
+        builder = make_builder(
+            config=SimpleNamespace(Cache=None),
+            library=libraries[0],
+            libraries=libraries,
+            playlist=True,
+            details={"cache_builders": 0},
+        )
+
+        with pytest.raises(Failed, match="only combine libraries from one Plex server"):
+            builder.gather_ids(
+                "tracearr_history",
+                {"list_type": "history", "list_days": 30, "list_size": 10, "list_minimum": 0},
+            )
 
 
 class TestBuildFilter:
@@ -843,3 +1189,8 @@ class TestDispatchTables:
         assert "tmdb" in text, "all_builders missing tmdb-related entries"
         assert "trakt" in text, "all_builders missing trakt-related entries"
         assert "imdb" in text, "all_builders missing imdb-related entries"
+        assert "serializd_list" in all_builders
+        assert "serializd_watchlist" in all_builders
+        assert "serializd_trending" in all_builders
+        assert "serializd_popular" in all_builders
+        assert "serializd_featured" in all_builders

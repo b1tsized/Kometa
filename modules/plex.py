@@ -4,6 +4,7 @@ import time
 from datetime import datetime, timedelta
 from xml.etree.ElementTree import ParseError
 
+import langcodes
 import plexapi
 from PIL import Image
 from plexapi import utils  # type: ignore[attr-defined]  # utils is not re-exported from plexapi.__init__
@@ -135,6 +136,19 @@ search_translation = {
     "track_source": "track.source",
     "track_label": "track.label",
 }
+
+
+def base_language_code(value):
+    """Reduce a language value in any common form down to its base ISO 639-1 code ("es", "en"):
+    a 3-letter ISO 639-2/3 code, including bibliographic/terminological pairs that differ from
+    their ISO 639-1 equivalent (e.g. "chi" -> "zh", "deu"/"ger" -> "de"), or a BCP-47/POSIX locale
+    tag (e.g. "es-419", "en_US"). Falls back to the value unchanged if it can't be parsed."""
+    if not value:
+        return value
+    try:
+        return langcodes.Language.get(str(value)).language or value
+    except ValueError:
+        return value
 
 
 def get_asset_image_matches(file_filter, file_name):
@@ -868,6 +882,7 @@ class Plex(Library):
         self._users = []
         self._all_items = []
         self._account = None
+        self._language_choice_cache = {}
         self.agent = self.Plex.agent
         self.scanner = self.Plex.scanner
         source_setting = next((s for s in self.Plex.settings() if s.id in ["ratingsSource"]), None)  # type: ignore[union-attr]
@@ -1158,10 +1173,27 @@ class Plex(Library):
             if not is_full or force:
                 self.item_reload(item)
                 self.cached_items[item.ratingKey] = (item, True)
+                # A real reload means this item's data may have changed - drop any cached_item_attr() reads for it so check_filter re-reads fresh values.
+                for key in [k for k in self.filter_attr_cache if k[0] == item.ratingKey]:
+                    del self.filter_attr_cache[key]
         except (BadRequest, NotFound) as e:
             logger.stacktrace()
             raise Failed(f"Item Failed to Load: {e}")
         return item
+
+    def cached_item_attr(self, item, attr):
+        # Memoizes a plain item.<attr> read for the rest of the run - safe because reload() above already clears this item's entries the moment a real reload happens, so a cached value is exactly as fresh as reading the attribute directly would be.
+        cache_key = (item.ratingKey, attr)
+        if cache_key not in self.filter_attr_cache:
+            self.filter_attr_cache[cache_key] = getattr(item, attr)
+        return self.filter_attr_cache[cache_key]
+
+    def cached_item_subitems(self, item, method_name):
+        # Memoizes item.<method_name>() (seasons/episodes/albums/tracks) - same cache/purge contract as cached_item_attr() above. Kometa never adds/removes these itself, so a cached listing is exactly as fresh as a live re-fetch within one run.
+        cache_key = (item.ratingKey, method_name)
+        if cache_key not in self.filter_attr_cache:
+            self.filter_attr_cache[cache_key] = list(getattr(item, method_name)())
+        return self.filter_attr_cache[cache_key]
 
     @PLEX_RETRY
     def edit_query(self, item, edits, advanced=False):
@@ -1270,21 +1302,43 @@ class Plex(Library):
             names = []
             choices = {}
             use_title = title and final_search not in ["contentRating", "audioLanguage", "subtitleLanguage", "resolution"]
-            is_episode_lang = final_search in ("episode.audioLanguage", "episode.subtitleLanguage")
             for choice in self.get_tags(final_search):
                 if choice.title not in names:  # type: ignore[union-attr]
                     names.append((choice.title, choice.key) if name_pairs else choice.title)  # type: ignore[union-attr]
                 value = choice.title if use_title else choice.key  # type: ignore[union-attr]
-                # Strip region from episode language keys so "Spanish" maps to "es" not "es-ES" when multiple locale variants are returned.
-                title_value = value.split("-")[0] if (not use_title and is_episode_lang and "-" in str(value)) else value
-                choices[choice.title] = title_value  # type: ignore[union-attr]
+                choices[choice.title] = value  # type: ignore[union-attr]
                 choices[choice.key] = value  # type: ignore[union-attr]
-                choices[choice.title.lower()] = title_value  # type: ignore[union-attr]
+                choices[choice.title.lower()] = value  # type: ignore[union-attr]
                 choices[choice.key.lower()] = value  # type: ignore[union-attr]
             return choices, names
         except NotFound:
             logger.debug(f"Search Attribute: {final_search}")
             raise Failed(f"Plex Error: plex_search attribute: {search_name} not supported")
+
+    def get_language_search_values(self, search_name, code):
+        """Every Plex audioLanguage/subtitleLanguage filter value in this library that matches `code`:
+        if `code` is itself a specific value Plex reports (e.g. "es-419" or the 3-letter "spa"), only
+        that exact value is targeted; otherwise every variant that normalizes to it as a base ISO 639-1
+        code is returned (e.g. "es" -> ["es-419", "es-MX", "spa"]). Choices are fetched once per
+        library per run and cached."""
+        if search_name not in self._language_choice_cache:
+            final_search = search_translation[search_name] if search_name in search_translation else search_name
+            final_search = show_translation[final_search] if self.is_show and final_search in show_translation else final_search
+            final_search = get_tags_translation[final_search] if final_search in get_tags_translation else final_search
+            exact_map = {}
+            code_map = {}
+            try:
+                for choice in self.get_tags(final_search):
+                    key = choice.key.lower()  # type: ignore[union-attr]
+                    exact_map[key] = choice.key  # type: ignore[union-attr]
+                    code_map.setdefault(base_language_code(key), []).append(choice.key)  # type: ignore[union-attr]
+            except NotFound:
+                logger.debug(f"Search Attribute: {final_search}")
+            self._language_choice_cache[search_name] = (exact_map, code_map)
+        exact_map, code_map = self._language_choice_cache[search_name]
+        if code != base_language_code(code) and code in exact_map:
+            return [exact_map[code]]
+        return code_map.get(code, [])
 
     @PLEX_RETRY
     def get_tags(self, tag):
@@ -1423,6 +1477,89 @@ class Plex(Library):
                 self._save_multi_edits_with_retry()
                 total_sent += len(chunk)
             logger.exorcise()
+
+    @staticmethod
+    def _group_items_by_type(items):
+        # batchMultiEdits() requires every item in one call to share the same Plex object type (mixed show/season raises BadRequest), so group before chunking.
+        groups = {}
+        order = []
+        for item in items:
+            item_type = getattr(item, "type", None)
+            if item_type not in groups:
+                groups[item_type] = []
+                order.append(item_type)
+            groups[item_type].append(item)
+        return [groups[t] for t in order]
+
+    def batch_add_label(self, items, label):
+        # Batches an additive-only label across items via batchMultiEdits, same mechanism as alter_collection.
+        if not items:
+            return
+        batch_size = 100
+        total_sent = 0
+        for group in self._group_items_by_type(items):
+            for i in range(0, len(group), batch_size):
+                chunk = group[i : i + batch_size]
+                logger.ghost(f"Adding label '{label}' to {len(chunk)} items [{total_sent} so far]")
+                self.Plex.batchMultiEdits(chunk)
+                self.Plex.addLabel(label)
+                self._save_multi_edits_with_retry()
+                total_sent += len(chunk)
+        logger.exorcise()
+
+    @staticmethod
+    def tag_diff(current_tags, add_tags=None, remove_tags=None, sync_tags=None):
+        # Same diffing logic edit_tags() uses per-item, extracted so callers can batch the result across items.
+        _add_tags = add_tags if add_tags else []
+        _remove_tags = remove_tags if remove_tags else []
+        _sync_tags = sync_tags if sync_tags else []
+        _add = [t for t in _add_tags + _sync_tags if t not in current_tags]
+        _remove = [t for t in current_tags if (sync_tags is not None and t not in _sync_tags) or t in _remove_tags]
+        return _add, _remove
+
+    def batch_edit_tags(self, items, attr, add_tags=None, remove_tags=None, locked=True):
+        # Batches label/genre add+remove across items; safe for a heterogeneous batch since Plex's batch edit is additive-per-item on add and targeted on remove.
+        if not items or (not add_tags and not remove_tags):
+            return
+        if attr not in ("label", "genre"):
+            raise NotImplementedError(f"batch_edit_tags: unsupported attr '{attr}' (only 'label'/'genre' verified so far)")
+        batch_size = 100
+        total_sent = 0
+        for group in self._group_items_by_type(items):
+            for i in range(0, len(group), batch_size):
+                chunk = group[i : i + batch_size]
+                logger.ghost(f"Batch editing {attr} for {len(chunk)} items [{total_sent} so far]")
+                # addLabel/addGenre are only accessible after batchMultiEdits() is called, so access them inline here, not cached earlier.
+                self.Plex.batchMultiEdits(chunk)
+                if add_tags:
+                    if attr == "label":
+                        self.Plex.addLabel(list(add_tags), locked=locked)
+                    else:
+                        self.Plex.addGenre(list(add_tags), locked=locked)
+                if remove_tags:
+                    if attr == "label":
+                        self.Plex.removeLabel(list(remove_tags), locked=locked)
+                    else:
+                        self.Plex.removeGenre(list(remove_tags), locked=locked)
+                self._save_multi_edits_with_retry()
+                total_sent += len(chunk)
+        logger.exorcise()
+
+    def batch_edit_field(self, items, field, value, locked=True):
+        # Batches a single scalar field to the same value across items via batchMultiEdits; only safe when every item in the batch shares one target value (e.g. item_critic/audience/user_rating, which set one value for a whole collection).
+        if not items:
+            return
+        batch_size = 100
+        total_sent = 0
+        for group in self._group_items_by_type(items):
+            for i in range(0, len(group), batch_size):
+                chunk = group[i : i + batch_size]
+                logger.ghost(f"Batch editing '{field}' for {len(chunk)} items [{total_sent} so far]")
+                self.Plex.batchMultiEdits(chunk)
+                self.Plex.editField(field, value, locked=locked)
+                self._save_multi_edits_with_retry()
+                total_sent += len(chunk)
+        logger.exorcise()
 
     def move_item(self, collection, item, after=None):
         key = f"{collection.key}/items/{item}/move"
@@ -2287,6 +2424,23 @@ class Plex(Library):
                 found_rating = self.config.IMDb.get_episode_rating(imdb_id, item.seasonNumber, item.episodeNumber)
             else:
                 found_rating = self.config.IMDb.get_rating(imdb_id)
+        elif variable_name == "floppy_rating":
+            if not getattr(self.config, "Floppy", None):
+                raise OverlayError("Overlay Error: Floppy is not configured in your config file")
+            floppy_tmdb_id = tmdb_id
+            if not self.is_movie and floppy_tmdb_id is None:
+                try:
+                    floppy_tmdb_id = self.config.TMDb.get_item(item_to_id, tmdb_id, tvdb_id, imdb_id, is_movie=False).tmdb_id
+                except Failed:
+                    pass
+            found_rating = self.config.Floppy.get_overlay_rating(
+                "episode" if isinstance(item, Episode) else "movie" if self.is_movie else "tv",
+                tmdb_id=floppy_tmdb_id,
+                tvdb_id=tvdb_id,
+                imdb_id=imdb_id,
+                season=item.seasonNumber if isinstance(item, Episode) else None,
+                episode=item.episodeNumber if isinstance(item, Episode) else None,
+            )
         elif variable_name == "trakt_user_rating":
             if getattr(self, "_trakt_user_ratings", None) is None:
                 self._trakt_user_ratings = self.config.Trakt.user_ratings(self.is_movie)
@@ -2302,6 +2456,23 @@ class Plex(Library):
                 found_rating = self.config.Trakt.get_rating(imdb_id, self.is_movie)
             else:
                 raise OverlayError("Overlay Error: No Trakt rating found")
+        elif variable_name == "serializd_rating":
+            if not self.config.Serializd:
+                raise OverlayError("Overlay Error: Serializd is not configured in your config file")
+            if not tmdb_id and tvdb_id:
+                tmdb_id = self.config.Convert.tvdb_to_tmdb(tvdb_id)
+            if not tmdb_id and imdb_id:
+                converted_id, converted_type = self.config.Convert.imdb_to_tmdb(imdb_id)
+                if converted_type == "show":
+                    tmdb_id = converted_id
+            if not tmdb_id:
+                raise MappingConvertError(f"Mapping/Convert Error: No TMDb ID for {item.title} (Guid: {item.guid})")
+            if isinstance(item, Episode):
+                found_rating = self.config.Serializd.get_episode_rating(tmdb_id, item.seasonNumber, item.episodeNumber)
+            elif self.is_show:
+                found_rating = self.config.Serializd.get_show_rating(tmdb_id)
+            else:
+                raise OverlayError("Overlay Error: Serializd ratings are only available for shows and episodes")
         elif str(variable_name).startswith("mdb"):
             mdb_item = None
             if self.config.MDBList.limit is False:
@@ -2567,13 +2738,17 @@ class Plex(Library):
         return attribute, modifier, final
 
     def check_filters(self, item, filters_in, current_time):
+        already_reloaded = False  # Same item can't change genre/label/collection mid-call, so only the first such filter needs to force a network reload.
         for filter_method, filter_data in filters_in:
             filter_attr, modifier, filter_final = self.split(filter_method)
-            if self.check_filter(item, filter_attr, modifier, filter_final, filter_data, current_time) is False:
+            tag_filter = filter_attr in ["genre", "label", "collection"]
+            if self.check_filter(item, filter_attr, modifier, filter_final, filter_data, current_time, force_reload=tag_filter and not already_reloaded) is False:
                 return False
+            if tag_filter:
+                already_reloaded = True
         return True
 
-    def check_filter(self, item, filter_attr, modifier, filter_final, filter_data, current_time):
+    def check_filter(self, item, filter_attr, modifier, filter_final, filter_data, current_time, force_reload=None):
         filter_actual = attribute_translation[filter_attr] if filter_attr in attribute_translation else filter_attr
         if isinstance(item, Movie):
             item_type = "movie"
@@ -2593,9 +2768,10 @@ class Plex(Library):
             return True
         if filter_attr not in builder.filters[item_type]:
             return True
-        item = self.reload(item, force=filter_attr in ["genre", "label", "collection"])
+        force = filter_attr in ["genre", "label", "collection"] if force_reload is None else force_reload  # Fallback preserves old always-force behavior for any future direct caller that skips check_filters.
+        item = self.reload(item, force=force)
         if filter_attr in builder.date_filters:
-            if util.is_date_filter(getattr(item, filter_actual), modifier, filter_data, filter_final, current_time):
+            if util.is_date_filter(self.cached_item_attr(item, filter_actual), modifier, filter_data, filter_final, current_time):
                 return False
         elif filter_attr in builder.string_filters:
             values = []
@@ -2613,21 +2789,23 @@ class Plex(Library):
                     if attr and attr not in values:
                         values.append(attr)
             elif filter_attr in ["filepath", "folder"]:
-                values = [loc for loc in item.locations if loc]
+                values = [loc for loc in self.cached_item_attr(item, "locations") if loc]
             elif filter_attr == "season_title":
                 values = [item.season().title]
             elif filter_attr == "show_title":
                 values = [item.show().title]
             else:
-                test_value = getattr(item, filter_actual)
+                # summary/editionTitle can be written by update_details with no cache eviction anywhere (unlike title/studio/content_rating's operations.py path, which does evict) - read live, not cached, for these two specifically.
+                test_value = getattr(item, filter_actual) if filter_actual in ("summary", "editionTitle") else self.cached_item_attr(item, filter_actual)
                 values = [test_value] if test_value else []
             if util.is_string_filter(values, modifier, filter_data):
                 return False
         elif filter_attr in builder.boolean_filters:
             filter_check = False
             if filter_attr == "has_collection":
-                filter_check = len(item.collections) > 0
+                filter_check = len(self.cached_item_attr(item, "collections")) > 0
             elif filter_attr == "has_edition":
+                # editionTitle can be written by update_details with no cache eviction anywhere - read live, not cached.
                 filter_check = True if item.editionTitle else False
             elif filter_attr == "has_stinger":
                 filter_check = False
@@ -2648,7 +2826,7 @@ class Plex(Library):
             if util.is_boolean_filter(filter_data, filter_check):
                 return False
         elif filter_attr == "history":
-            item_date = item.originallyAvailableAt
+            item_date = self.cached_item_attr(item, "originallyAvailableAt")
             if item_date is None:
                 return False
             elif filter_data == "day":
@@ -2667,13 +2845,13 @@ class Plex(Library):
                     return False
         elif filter_attr in ["seasons", "episodes", "albums", "tracks"]:
             if filter_attr == "seasons":
-                sub_items = item.seasons()
+                sub_items = self.cached_item_subitems(item, "seasons")
             elif filter_attr == "albums":
-                sub_items = item.albums()
+                sub_items = self.cached_item_subitems(item, "albums")
             elif filter_attr == "tracks":
-                sub_items = item.tracks()
+                sub_items = self.cached_item_subitems(item, "tracks")
             else:
-                sub_items = item.episodes()
+                sub_items = self.cached_item_subitems(item, "episodes")
             filters_in = []
             percentage = 60
             count = None
@@ -2702,33 +2880,41 @@ class Plex(Library):
                     if failures > failure_threshold:
                         return False
         elif (filter_attr != "year" and filter_attr in builder.number_filters) or modifier in [".gt", ".gte", ".lt", ".lte", ".count_gt", ".count_gte", ".count_lt", ".count_lte"]:
-            test_number = []
-            if filter_attr in ["channels", "height", "width", "aspect"]:
-                test_number = 0
-                for media in item.media:
-                    attr = getattr(media, filter_actual)
-                    if attr and attr > test_number:
-                        test_number = attr
-            elif filter_attr == "stinger_rating":
-                test_number = None
-                if item.ratingKey in self.movie_rating_key_map and self.movie_rating_key_map[item.ratingKey] in self.config.mediastingers:
-                    test_number = self.config.mediastingers[self.movie_rating_key_map[item.ratingKey]]
-            elif filter_attr == "versions":
-                test_number = len(item.media)
-            elif filter_attr == "audio_language":
-                for media in item.media:
-                    for part in media.parts:
-                        test_number.extend([a.language for a in part.audioStreams()])
-            elif filter_attr == "subtitle_language":
-                for media in item.media:
-                    for part in media.parts:
-                        test_number.extend([s.language for s in part.subtitleStreams()])
-            elif filter_attr == "duration":
-                test_number = getattr(item, filter_actual)
-                if test_number:
-                    test_number /= 60000
+            # channels/height/width/aspect/versions/audio_language/subtitle_language/duration are media-file properties Kometa never writes - cache them; ratings/tmdb_* stay uncached since update_item_details can write those mid-run.
+            cacheable = filter_attr in ("channels", "height", "width", "aspect", "versions", "audio_language", "subtitle_language", "duration")
+            cache_key = (item.ratingKey, f"media_number:{filter_attr}")
+            if cacheable and cache_key in self.filter_attr_cache:
+                test_number = self.filter_attr_cache[cache_key]
             else:
-                test_number = getattr(item, filter_actual)
+                test_number = []
+                if filter_attr in ["channels", "height", "width", "aspect"]:
+                    test_number = 0
+                    for media in item.media:
+                        attr = getattr(media, filter_actual)
+                        if attr and attr > test_number:
+                            test_number = attr
+                elif filter_attr == "stinger_rating":
+                    test_number = None
+                    if item.ratingKey in self.movie_rating_key_map and self.movie_rating_key_map[item.ratingKey] in self.config.mediastingers:
+                        test_number = self.config.mediastingers[self.movie_rating_key_map[item.ratingKey]]
+                elif filter_attr == "versions":
+                    test_number = len(item.media)
+                elif filter_attr == "audio_language":
+                    for media in item.media:
+                        for part in media.parts:
+                            test_number.extend([a.language for a in part.audioStreams()])
+                elif filter_attr == "subtitle_language":
+                    for media in item.media:
+                        for part in media.parts:
+                            test_number.extend([s.language for s in part.subtitleStreams()])
+                elif filter_attr == "duration":
+                    test_number = getattr(item, filter_actual)
+                    if test_number:
+                        test_number /= 60000
+                else:
+                    test_number = getattr(item, filter_actual)
+                if cacheable:
+                    self.filter_attr_cache[cache_key] = test_number
             if modifier in [".count_gt", ".count_gte", ".count_lt", ".count_lte"]:
                 test_number = len(test_number) if test_number else 0  # type: ignore[arg-type]
                 modifier = f".{modifier[7:]}"
@@ -2750,7 +2936,8 @@ class Plex(Library):
             elif filter_attr in ["content_rating", "year", "rating"]:
                 attrs = [getattr(item, filter_actual)]
             elif filter_attr in ["actor", "country", "director", "genre", "label", "producer", "writer", "collection", "network"]:
-                attrs = [attr.tag for attr in getattr(item, filter_actual)]
+                # genre/label/collection are covered by check_filters' force-reload above; the other 6 here are never written by Kometa anywhere, so caching is safe for the whole set.
+                attrs = [attr.tag for attr in self.cached_item_attr(item, filter_actual)]
             else:
                 raise Failed(f"Filter Error: filter: {filter_final} not supported")
             if modifier == ".regex":

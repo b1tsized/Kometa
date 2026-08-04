@@ -79,6 +79,24 @@ class Operations:
         self.config = config
         self.library = library
 
+    def _sync_serializd_watched(self, item, tmdb_id):
+        watched_by_season = {}
+        for episode in self.library.cached_item_subitems(item, "episodes"):
+            if getattr(episode, "isWatched", False) or (getattr(episode, "viewCount", 0) or 0) > 0:
+                watched_by_season.setdefault(episode.seasonNumber, set()).add(episode.episodeNumber)
+
+        updated = False
+        if watched_by_season:
+            show_tmdb_id = tmdb_id()
+            for season_number, episode_numbers in sorted(watched_by_season.items()):
+                already_synced = set(self.config.Cache.query_serializd_watched(self.config.Serializd.cache_key, show_tmdb_id, season_number)) if self.config.Cache else set()
+                pending = sorted(episode_numbers - already_synced)
+                if pending and self.config.Serializd.log_watched_episodes(show_tmdb_id, season_number, pending):
+                    updated = True
+                    if self.config.Cache:
+                        self.config.Cache.update_serializd_watched(self.config.Serializd.cache_key, show_tmdb_id, season_number, pending)
+        logger.info(f"Serializd Watched | {'Synced' if updated else 'No Updates'}")
+
     def _should_be_deleted(self, col_in, labels_in, configured_in, managed_in, less_in, configured_names=None):
         # Return True if the collection matches the delete_collections criteria.
         if all((x is None for x in [configured_in, managed_in, less_in])):
@@ -133,6 +151,7 @@ class Operations:
         logger.debug(f"Mass Square Art Update: {self.library.mass_square_art_update}")
         logger.debug(f"Mass Collection Mode Update: {self.library.mass_collection_mode}")
         logger.debug(f"Split Duplicates: {self.library.split_duplicates}")
+        logger.debug(f"Sync Watchlist to Serializd: {self.library.sync_watchlist_to_serializd}")
         logger.debug(f"Radarr Add All Existing: {self.library.radarr_add_all_existing}")
         logger.debug(f"Radarr Remove by Tag: {self.library.radarr_remove_by_tag}")
         logger.debug(f"Sonarr Add All Existing: {self.library.sonarr_add_all_existing}")
@@ -185,11 +204,13 @@ class Operations:
             genre_edits = {"add": {}, "remove": {}}
             content_edits = {}
             studio_edits = {}
+            title_edits = {}
             date_edits = {"originallyAvailableAt": {}, "addedAt": {}}
             remove_edits = {}
             reset_edits = {}
             lock_edits = {}
             unlock_edits = {}
+            combinable_edits = {}  # per-item {ratingKey: {"fields": {attr: value}, "genre": (add, remove)}} for flush_combined_edits()
             ep_rating_edits = {"audienceRating": {}, "rating": {}, "userRating": {}}
             ep_remove_edits = {}
             ep_reset_edits = {}
@@ -232,8 +253,8 @@ class Operations:
                 if self.library.remove_title_parentheses:
                     if not any([f.name == "title" and f.locked for f in item.fields]) and item.title.endswith(")"):
                         new_title = re.sub(" \\(\\w+\\)$", "", item.title)
-                        item.editTitle(new_title)
-                        item_edits += f"\nUpdated Title: {item.title[:25]:<25} | {new_title}"
+                        title_edits.setdefault(new_title, []).append(item.ratingKey)
+                        item_edits += f"\nUpdated Title (Batched): {item.title[:25]:<25} | {new_title}"
 
                 if self.library.mass_imdb_parental_labels:
                     try:
@@ -291,6 +312,43 @@ class Operations:
                     if not _tmdb_obj:
                         raise Failed
                     return _tmdb_obj
+
+                _serializd_tmdb_id = None
+
+                def serializd_tmdb_id():
+                    nonlocal _serializd_tmdb_id
+                    if _serializd_tmdb_id is None:
+                        _serializd_tmdb_id = tmdb_id or False
+                        if not _serializd_tmdb_id and tvdb_id:
+                            _serializd_tmdb_id = self.config.Convert.tvdb_to_tmdb(tvdb_id) or False
+                        if not _serializd_tmdb_id and imdb_id:
+                            converted_id, converted_type = self.config.Convert.imdb_to_tmdb(imdb_id)
+                            if converted_type == "show":
+                                _serializd_tmdb_id = converted_id or False
+                    if not _serializd_tmdb_id:
+                        raise Failed(f"Serializd Error: No TMDb ID for {item.title}")
+                    return _serializd_tmdb_id
+
+                _serializd_rating = None
+
+                def serializd_rating():
+                    nonlocal _serializd_rating
+                    if not self.config.Serializd:
+                        raise Failed("Serializd Error: Serializd is not configured")
+                    if _serializd_rating is None:
+                        _serializd_rating = self.config.Serializd.get_show_rating(serializd_tmdb_id())
+                    return _serializd_rating
+
+                if self.library.sync_watchlist_to_serializd:
+                    if not self.library.is_show:
+                        logger.warning("Serializd Warning: sync_watchlist_to_serializd is only available for show libraries")
+                    elif not self.config.Serializd:
+                        logger.error("Serializd Error: sync_watchlist_to_serializd requires Serializd authentication")
+                    else:
+                        try:
+                            self._sync_serializd_watched(item, serializd_tmdb_id)
+                        except Failed as err:
+                            logger.error(err)
 
                 _tmdb_release_dates_obj = None
 
@@ -508,6 +566,26 @@ class Operations:
                                             found_rating = _ratings[_id]
                                         else:
                                             raise Failed
+                                    elif option == "serializd":
+                                        if self.library.is_movie:
+                                            logger.info(f"Serializd Ratings are only available for Shows: {item.title}")
+                                            raise Failed
+                                        found_rating = serializd_rating()
+                                    elif option == "floppy":
+                                        if not self.config.Floppy:
+                                            raise Failed
+                                        floppy_tmdb_id = tmdb_id
+                                        if not self.library.is_movie and floppy_tmdb_id is None:
+                                            try:
+                                                floppy_tmdb_id = tmdb_obj().tmdb_id
+                                            except Failed:
+                                                pass
+                                        found_rating = self.config.Floppy.get_rating(
+                                            "movie" if self.library.is_movie else "tv",
+                                            tmdb_id=floppy_tmdb_id,
+                                            tvdb_id=tvdb_id,
+                                            imdb_id=imdb_id,
+                                        )
                                     elif str(option).startswith("plex"):
                                         ratings = self.library.get_ratings(item)
                                         try:
@@ -556,7 +634,7 @@ class Operations:
                                         found_rating = mal_obj().score  # noqa
                                     else:
                                         found_rating = option
-                                    if not found_rating:
+                                    if found_rating is None:
                                         logger.info(f"No {option} {name_display[item_attr]} Found")
                                         raise Failed
                                     found_rating = f"{float(found_rating):.1f}"
@@ -564,6 +642,7 @@ class Operations:
                                         if found_rating not in rating_edits[item_attr]:
                                             rating_edits[item_attr][found_rating] = []
                                         rating_edits[item_attr][found_rating].append(item.ratingKey)
+                                        combinable_edits.setdefault(item.ratingKey, {}).setdefault("fields", {})[item_attr] = found_rating
                                         item_edits += f"\n{name_display[item_attr]} (Batched) | {found_rating}"
                                     break
                                 except Failed:
@@ -586,6 +665,20 @@ class Operations:
                                     new_genres = omdb_obj().genres  # noqa
                                 elif option == "tvdb":
                                     new_genres = tvdb_obj().genres  # noqa
+                                elif option in ["serializd", "serializd_nanogenres", "serializd_all"]:
+                                    if self.library.is_movie:
+                                        logger.info(f"Serializd Genres are only available for Shows: {item.title}")
+                                        raise Failed
+                                    if not self.config.Serializd:
+                                        logger.info("Serializd Error: Serializd is not configured")
+                                        raise Failed
+                                    serializd_id = serializd_tmdb_id()
+                                    if option == "serializd_nanogenres":
+                                        new_genres = self.config.Serializd.get_show_nanogenres(serializd_id)
+                                    elif option == "serializd_all":
+                                        new_genres = self.config.Serializd.get_show_all_genres(serializd_id)
+                                    else:
+                                        new_genres = self.config.Serializd.get_show_genres(serializd_id)
                                 elif str(option) in anidb.weights:
                                     new_genres = [str(t).title() for t, w in anidb_obj().tags.items() if w >= anidb.weights[str(option)]]  # noqa
                                 elif option == "mal":
@@ -615,6 +708,8 @@ class Operations:
                         new_genres = mapped_genres
                     _add = sorted(set(new_genres) - set(item_genres))
                     _remove = sorted(set(item_genres) - set(new_genres))
+                    if _add or _remove:
+                        combinable_edits.setdefault(item.ratingKey, {})["genre"] = (_add, _remove)
                     for genre_list, edit_type in [(_add, "add"), (_remove, "remove")]:
                         if genre_list:
                             for g in genre_list:
@@ -723,6 +818,7 @@ class Operations:
                         if new_rating not in content_edits:
                             content_edits[new_rating] = []
                         content_edits[new_rating].append(item.ratingKey)
+                        combinable_edits.setdefault(item.ratingKey, {}).setdefault("fields", {})["contentRating"] = new_rating
                         item_edits += f"\nContent Rating (Batched) | {new_rating}"
                         do_lock = False
 
@@ -895,6 +991,7 @@ class Operations:
                                         if new_date not in date_edits[item_attr]:
                                             date_edits[item_attr][new_date] = []
                                         date_edits[item_attr][new_date].append(item.ratingKey)
+                                        combinable_edits.setdefault(item.ratingKey, {}).setdefault("fields", {})[item_attr] = new_date
                                         item_edits += f"\n{name_display[item_attr]} (Batched) | {new_date}"
                                     break
                                 except Failed:
@@ -1225,7 +1322,7 @@ class Operations:
                     if any(["imdb" in x for x, _ in episode_ops if x]) and not imdb_id:
                         logger.info(f"No IMDb ID for Guid: {item.guid}")
 
-                    for ep in item.episodes():
+                    for ep in self.library.cached_item_subitems(item, "episodes"):
                         ep = self.library.reload(ep)
                         item_title = self.library.get_item_display_title(ep)
                         logger.info("")
@@ -1285,12 +1382,32 @@ class Operations:
                                                 found_rating = self.config.IMDb.get_episode_rating(imdb_id, ep.seasonNumber, ep.episodeNumber)
                                             elif imdb_id and option == "trakt":
                                                 found_rating = self.config.Trakt.get_episode_rating(imdb_id, ep.seasonNumber, ep.episodeNumber)
+                                            elif option == "serializd":
+                                                if not self.config.Serializd:
+                                                    raise Failed("Serializd Error: Serializd is not configured")
+                                                found_rating = self.config.Serializd.get_episode_rating(serializd_tmdb_id(), ep.seasonNumber, ep.episodeNumber)
+                                            elif option == "serializd_user":
+                                                if not self.config.Serializd:
+                                                    raise Failed("Serializd Error: Serializd is not configured")
+                                                found_rating = self.config.Serializd.get_episode_user_rating(serializd_tmdb_id(), ep.seasonNumber, ep.episodeNumber)
+                                            elif option == "floppy":
+                                                if not self.config.Floppy:
+                                                    raise Failed
+                                                show_tmdb_id = tmdb_item.tmdb_id if tmdb_item else tmdb_id
+                                                found_rating = self.config.Floppy.get_rating(
+                                                    "episode",
+                                                    tmdb_id=show_tmdb_id,
+                                                    tvdb_id=tvdb_id,
+                                                    imdb_id=imdb_id,
+                                                    season=ep.seasonNumber,
+                                                    episode=ep.episodeNumber,
+                                                )
                                             else:
                                                 try:
                                                     found_rating = float(option)
                                                 except ValueError:
                                                     pass
-                                            if not found_rating:
+                                            if found_rating is None:
                                                 logger.info(f"  No {option} {name_display[item_attr]} Found")
                                                 raise Failed
                                             found_rating = f"{float(found_rating):.1f}"
@@ -1367,6 +1484,48 @@ class Operations:
                             for batch_item in batch_items:
                                 cache_evictions.add(batch_item.ratingKey)
 
+            def flush_combined_edits():
+                # perf checklist item 17: merges items needing 2+ rating/genre/contentRating/date changes into one PUT instead of one per attribute type.
+                merge_keys = [rk for rk, edit in combinable_edits.items() if len(edit.get("fields", {})) + (1 if "genre" in edit else 0) >= 2]
+                if not merge_keys:
+                    return
+                merge_items = self.library.load_list_from_cache(merge_keys)
+                if not merge_items:
+                    return
+                item_type_name = f"{'Movie' if self.library.is_movie else 'Show'}{'s' if len(merge_items) > 1 else ''}"
+                logger.info(f"Plex Combined Update: {len(merge_items)} {item_type_name} with 2+ attribute types changed this run")
+                for group in self.library._group_items_by_type(merge_items):
+                    for item in group:
+                        edit = combinable_edits[item.ratingKey]
+                        self.library.Plex.batchMultiEdits([item])
+                        for field, value in edit.get("fields", {}).items():
+                            if field == "addedAt":
+                                update_date = datetime.strptime(value, "%Y-%m-%d")
+                                try:
+                                    value = int(round(update_date.timestamp()))
+                                except (TypeError, OSError):
+                                    offset = int(datetime(2000, 1, 1, tzinfo=timezone.utc).timestamp() - datetime(2000, 1, 1).timestamp())
+                                    value = int((update_date - epoch).total_seconds()) - offset
+                            self.library.Plex.editField(field, value)
+                        if "genre" in edit:
+                            genre_add, genre_remove = edit["genre"]
+                            if genre_add:
+                                self.library.Plex.editTags("genre", genre_add, remove=False)
+                            if genre_remove:
+                                self.library.Plex.editTags("genre", genre_remove, remove=True)
+                        self.library._save_multi_edits_with_retry()
+                        cache_evictions.add(item.ratingKey)
+                # Purge merged items from the value-keyed dicts below so they aren't written twice.
+                merge_key_set = set(merge_keys)
+                purge_targets = [*rating_edits.values(), content_edits, date_edits["originallyAvailableAt"], date_edits["addedAt"], genre_edits["add"], genre_edits["remove"]]
+                for edit_dict in purge_targets:
+                    for value_key in list(edit_dict.keys()):
+                        edit_dict[value_key] = [rk for rk in edit_dict[value_key] if rk not in merge_key_set]
+                        if not edit_dict[value_key]:
+                            del edit_dict[value_key]
+
+            flush_combined_edits()
+
             for tag_attribute, edit_dict in [("label", label_edits), ("genre", genre_edits)]:
                 for tag_operation, batch_edits in edit_dict.items():
                     plex_update_in_batches(batch_edits, display_attr=tag_attribute, tag_type=tag_operation, evict_cache=True)
@@ -1374,6 +1533,7 @@ class Operations:
                 plex_update_in_batches(rt_edits, display_attr=item_attr, evict_cache=True)
             plex_update_in_batches(content_edits, display_attr="contentRating", evict_cache=True)
             plex_update_in_batches(studio_edits, display_attr="studio", evict_cache=True)
+            plex_update_in_batches(title_edits, display_attr="title", evict_cache=True)
             plex_update_in_batches(date_edits["originallyAvailableAt"], display_attr="originallyAvailableAt", evict_cache=True)
             plex_update_in_batches(date_edits["addedAt"], display_attr="addedAt", evict_cache=True)
             plex_update_in_batches(remove_edits, out_type="remove", evict_cache=True)
