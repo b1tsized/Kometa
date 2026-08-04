@@ -1183,6 +1183,18 @@ class TestConnectionReuse:
         cache = make_cache(tmp_path)
         assert cache.connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
 
+    def test_temp_store_pinned_to_file(self, tmp_path):
+        # populate_imdb_bulk_episodes' staging table (potentially ~9.8M rows) must not
+        # depend on the linked libsqlite3's SQLITE_TEMP_STORE compile default - some
+        # builds (e.g. certain slim/Alpine images) default to always-memory, which would
+        # silently reintroduce a multi-hundred-MB-plus footprint the SQL-side join was
+        # written to avoid. 1 == SQLITE_TEMP_STORE_FILE; this must hold on the exact
+        # connection every cache method (including population) shares, not just be true
+        # in principle - if a future change removes or scopes-and-forgets-to-restore this
+        # pragma, this test fails.
+        cache = make_cache(tmp_path)
+        assert cache.connection.execute("PRAGMA temp_store").fetchone()[0] == 1
+
     def test_round_trip_still_works_across_calls(self, tmp_path):
         cache = make_cache(tmp_path)
         cache.update_letterboxd_map(False, 123, 456)
@@ -1491,6 +1503,25 @@ class TestPopulateImdbBulkEpisodes:
         result = cache.query_imdb_bulk_episodes(["tt0100001"])
         assert result == {"tt0100001": {"1": {"1": "8.1", "2": "7.9"}}}
         assert row_count == 2
+
+    def test_temp_store_is_file_backed_for_the_staging_table(self, tmp_path):
+        # Round 2 fix: imdb_episode_staging (potentially ~9.8M rows) must not depend on
+        # whatever SQLITE_TEMP_STORE the linked libsqlite3 was compiled with - some builds
+        # default TEMP TABLEs to always-memory, which would hold the whole staging table
+        # in RAM regardless of anything this method does. Cache.connection pins
+        # `PRAGMA temp_store = FILE` once, for the connection's whole lifetime, precisely
+        # so this holds for every population call without population itself needing to
+        # toggle it (SQLite rejects changing temp_store while a TEMP TABLE is open, so
+        # toggling it around just this call would be fragile for no benefit). Assert it on
+        # the exact connection the population path just ran on - immediately after the
+        # call, not merely "on a fresh Cache" - so a change that scopes-and-restores this
+        # pragma incorrectly (leaving it reset afterward) would still be caught.
+        cache = make_cache(tmp_path)
+        cache.populate_imdb_bulk("ratings", iter([("tt0000001", "5.0")]))
+
+        cache.populate_imdb_bulk_episodes(iter([("tt0000001", "tt0100001", "1", "1")]))
+
+        assert cache.connection.execute("PRAGMA temp_store").fetchone()[0] == 1
 
     def test_never_fetches_rows_back_into_python(self, tmp_path):
         """The Important review finding this fixes: populating imdb_bulk_episodes must

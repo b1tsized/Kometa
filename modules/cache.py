@@ -412,6 +412,24 @@ class Cache:
                 connection.execute("PRAGMA journal_mode=WAL")
             except sqlite3.Error:
                 pass
+            try:
+                # Pin TEMP TABLEs/indices/sort spills to disk rather than inheriting
+                # whatever SQLITE_TEMP_STORE the linked libsqlite3 was compiled with.
+                # populate_imdb_bulk_episodes' staging table is the motivating case (it
+                # can hold ~9.8M rows), but this covers every cache operation that might
+                # spill to temp storage, not just that one - e.g. a build compiled with
+                # SQLITE_TEMP_STORE=3 (always memory, as some slim/Alpine Python images
+                # ship) would otherwise hold that data in RAM regardless of what imdb.py
+                # does, silently reintroducing the exact multi-hundred-MB-plus footprint
+                # the SQLite-side join was written to eliminate. Set once, for the whole
+                # run, on this one shared connection - scoping it to just the episode
+                # population call and restoring the prior value afterward would need to
+                # avoid ever doing so while a TEMP TABLE is open (SQLite rejects changing
+                # temp_store then) for no benefit, since every other cache query is either
+                # tiny or already bounded by the 900-id chunking these methods use.
+                connection.execute("PRAGMA temp_store = FILE")
+            except sqlite3.Error:
+                pass
             self._connection = connection
         return self._connection
 
