@@ -4,7 +4,7 @@ import json
 import math
 import os
 import re
-import shutil
+from contextlib import contextmanager
 from typing import Literal, overload
 
 from modules import util
@@ -925,42 +925,51 @@ class IMDb:
         else:
             raise Failed(f"IMDb Error: Method {method} not supported")
 
+    @contextmanager
+    def _interface_rows(self, interface):
+        """Download title.<interface>.tsv.gz and yield a csv reader over its rows.
+
+        Reads rows straight out of the gzip stream, so the ~1 GB intermediate .tsv
+        the previous implementation wrote and immediately deleted is never created.
+        The reader is lazy: callers that only fold rows into a lookup table never
+        hold the full row set in memory. Also yields a progress callable returning
+        the fraction of the compressed file consumed so far, so callers can report
+        progress without knowing the row count up front.
+        """
+        gz = os.path.join(self.default_dir, f"title.{interface}.tsv.gz")
+        tsv = os.path.join(self.default_dir, f"title.{interface}.tsv")
+
+        # No longer written, but remove any left behind by an older version (see
+        # Global Constraint 4) so it is not orphaned on disk forever.
+        for stale in (gz, tsv):
+            if os.path.exists(stale):
+                os.remove(stale)
+
+        self.requests.get_stream(f"https://datasets.imdbws.com/title.{interface}.tsv.gz", gz, "IMDb Interface")
+
+        try:
+            total = os.path.getsize(gz)
+            with open(gz, "rb") as raw:
+                with gzip.open(raw, "rt", encoding="utf-8", newline="") as t:
+                    yield csv.reader(t, delimiter="\t"), (lambda: raw.tell() / total if total else 0.0)
+        finally:
+            if os.path.exists(gz):
+                os.remove(gz)
+
     @overload
     def _interface(self, interface: Literal["ratings"]) -> dict[str, str]: ...
     @overload
     def _interface(self, interface: Literal["basics"]) -> dict[str, list[str]]: ...
-    @overload
-    def _interface(self, interface: Literal["episode"]) -> list[list[str]]: ...
 
     def _interface(self, interface):
-        gz = os.path.join(self.default_dir, f"title.{interface}.tsv.gz")
-        tsv = os.path.join(self.default_dir, f"title.{interface}.tsv")
-
-        if os.path.exists(gz):
-            os.remove(gz)
-        if os.path.exists(tsv):
-            os.remove(tsv)
-
-        self.requests.get_stream(f"https://datasets.imdbws.com/title.{interface}.tsv.gz", gz, "IMDb Interface")
-
-        with open(tsv, "wb") as f_out:
-            with gzip.open(gz, "rb") as f_in:
-                shutil.copyfileobj(f_in, f_out)
-
-        with open(tsv, "r", encoding="utf-8") as t:
+        with self._interface_rows(interface) as (rows, _progress):
             if interface == "ratings":
-                data = {line[0]: line[1] for line in csv.reader(t, delimiter="\t")}
-            elif interface == "basics":
-                data = {line[0]: str(line[-1]).split(",") for line in csv.reader(t, delimiter="\t") if str(line[-1]) != "\\N"}
-            else:
-                data = [line for line in csv.reader(t, delimiter="\t")]
-
-        if os.path.exists(gz):
-            os.remove(gz)
-        if os.path.exists(tsv):
-            os.remove(tsv)
-
-        return data
+                return {line[0]: line[1] for line in rows}
+            # title.basics is ~12M rows whose genres come from only ~29 distinct values,
+            # and str.split allocates a fresh str per genre per row. Pooling them so every
+            # row shares one str object per distinct genre cuts this table by about a third.
+            genre_pool: dict[str, str] = {}
+            return {line[0]: [genre_pool.setdefault(g, g) for g in str(line[-1]).split(",")] for line in rows if str(line[-1]) != "\\N"}
 
     @property
     def ratings(self):
@@ -979,16 +988,18 @@ class IMDb:
         if self._episode_ratings is None:
             self._episode_ratings = {}
             logger.info("Processing IMDb rating for episodes. This may take a while...")
-            all_eps = self._interface("episode")
-            for i, (imdb_id, parent_id, season_num, episode_num) in enumerate(all_eps):
-                if imdb_id not in self.ratings:
-                    continue
-                if parent_id not in self._episode_ratings:
-                    self._episode_ratings[parent_id] = {}
-                if season_num not in self._episode_ratings[parent_id]:
-                    self._episode_ratings[parent_id][season_num] = {}
-                self._episode_ratings[parent_id][season_num][episode_num] = self.ratings[imdb_id]
-                logger.ghost(f"Processing IMDb rating for episodes: {i / len(all_eps) * 100:6.2f}%")
+            ratings = self.ratings
+            with self._interface_rows("episode") as (rows, progress):
+                for i, (imdb_id, parent_id, season_num, episode_num) in enumerate(rows, 1):
+                    if i % 100000 == 0:
+                        logger.ghost(f"Processing IMDb rating for episodes: {progress() * 100:6.2f}%")
+                    if imdb_id not in ratings:
+                        continue
+                    if parent_id not in self._episode_ratings:
+                        self._episode_ratings[parent_id] = {}
+                    if season_num not in self._episode_ratings[parent_id]:
+                        self._episode_ratings[parent_id][season_num] = {}
+                    self._episode_ratings[parent_id][season_num][episode_num] = ratings[imdb_id]
             logger.exorcise()
         return self._episode_ratings
 

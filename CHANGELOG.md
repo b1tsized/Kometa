@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Stream `title.episode.tsv.gz` rows directly from the gzip stream instead of materializing the full ~9.8M-row list, and pool the ~29 distinct genre strings in `title.basics` so repeated genres share one string object per row instead of allocating a fresh one each time. Removes the ~1 GB intermediate `.tsv` file the previous implementation wrote and deleted for every IMDb interface download, and cuts peak memory for `mass_episode_critic_rating_update` and `mass_genre_update` IMDb sources by multiple gigabytes. No output change.
+
 ## [v2.4.6] - 2026-07-30
 ### Added
 - Add `folder_location` and `folder_location.not` Plex search attributes for movie, show, and track-level music smart collections and Plex searches, using the root folders configured on the Plex library.
