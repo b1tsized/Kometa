@@ -93,6 +93,57 @@ def track_executemany_flushes(cache: Cache) -> dict:
     return flushed
 
 
+class _FetchTrackingCursor:
+    """Same idea as _TrackingCursor above, but counts fetchall()/fetchone() calls instead
+    of executemany() rows -- used to prove a code path never pulls query results back into
+    Python (e.g. a SQL-side JOIN that must not also be read into a dict)."""
+
+    def __init__(self, real_cursor, fetch_calls):
+        self._real_cursor = real_cursor
+        self._fetch_calls = fetch_calls
+
+    def fetchall(self, *args, **kwargs):
+        self._fetch_calls["count"] += 1
+        return self._real_cursor.fetchall(*args, **kwargs)
+
+    def fetchone(self, *args, **kwargs):
+        self._fetch_calls["count"] += 1
+        return self._real_cursor.fetchone(*args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._real_cursor, name)
+
+
+class _FetchTrackingConnection:
+    """Same idea as _TrackingConnection above, but hands back a _FetchTrackingCursor."""
+
+    def __init__(self, real_connection, fetch_calls):
+        self._real_connection = real_connection
+        self._fetch_calls = fetch_calls
+
+    def cursor(self):
+        return _FetchTrackingCursor(self._real_connection.cursor(), self._fetch_calls)
+
+    def __enter__(self):
+        self._real_connection.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        return self._real_connection.__exit__(exc_type, exc_val, exc_tb)
+
+    def __getattr__(self, name):
+        return getattr(self._real_connection, name)
+
+
+def track_fetch_calls(cache: Cache) -> dict:
+    """Swap cache's already-open connection for a _FetchTrackingConnection wrapper so every
+    fetchall()/fetchone() call anywhere in cache.py is counted. Returns the shared
+    {"count": int} dict the caller reads."""
+    fetch_calls = {"count": 0}
+    cache._connection = _FetchTrackingConnection(cache.connection, fetch_calls)
+    return fetch_calls
+
+
 def make_tmdb_episode(show_id=209867, episode_id=6855841, season_number=1, episode_number=28, vote_average=9.5, imdb_id=None, tvdb_id=None):
     return SimpleNamespace(
         tmdb_id=show_id,
@@ -1421,18 +1472,100 @@ class TestQueryImdbBulkRatingsAndGenres:
         assert all(imdb_id in result for imdb_id in present)
 
 
-class TestQueryImdbBulkRatingsAll:
-    # query_imdb_bulk_ratings_all is used by modules/imdb.py to build the title.episode
-    # join without a second title.ratings.tsv download - see its docstring for why a
-    # dedicated "dump the whole table" method exists alongside the chunked-by-id one.
-    def test_empty_table_returns_empty_dict(self, tmp_path):
-        cache = make_cache(tmp_path)
-        assert cache.query_imdb_bulk_ratings_all() == {}
+class TestPopulateImdbBulkEpisodes:
+    # populate_imdb_bulk_episodes joins raw (imdb_id, parent_id, season, episode) rows
+    # against imdb_bulk_ratings entirely in SQL - imdb_bulk_ratings must already be
+    # populated first, same as the real call order in modules/imdb.py.
 
-    def test_returns_full_table_as_dict(self, tmp_path):
+    def test_joins_against_ratings_and_skips_unmatched(self, tmp_path):
         cache = make_cache(tmp_path)
-        cache.populate_imdb_bulk("ratings", iter([("tt0000001", "5.6"), ("tt0000002", "6.1"), ("tt0000003", "7.4")]))
-        assert cache.query_imdb_bulk_ratings_all() == {"tt0000001": "5.6", "tt0000002": "6.1", "tt0000003": "7.4"}
+        cache.populate_imdb_bulk("ratings", iter([("tt1000001", "8.1"), ("tt1000002", "7.9")]))
+        rows = [
+            ("tt1000001", "tt0100001", "1", "1"),
+            ("tt1000002", "tt0100001", "1", "2"),
+            ("tt9999999", "tt0100001", "1", "3"),  # no matching rating -- must be skipped
+        ]
+
+        row_count = cache.populate_imdb_bulk_episodes(iter(rows))
+
+        result = cache.query_imdb_bulk_episodes(["tt0100001"])
+        assert result == {"tt0100001": {"1": {"1": "8.1", "2": "7.9"}}}
+        assert row_count == 2
+
+    def test_never_fetches_rows_back_into_python(self, tmp_path):
+        """The Important review finding this fixes: populating imdb_bulk_episodes must
+        never pull imdb_bulk_ratings (or anything else) back into Python - the join must
+        happen entirely inside SQLite's own INSERT ... SELECT execution, whose result rows
+        are consumed internally and never returned to the caller. track_fetch_calls counts
+        every fetchall()/fetchone() call anywhere in cache.py (same wrapping technique as
+        track_executemany_flushes above); run the population against a real, non-trivial
+        (50k-row) ratings table and assert fetchall/fetchone were never called - not "called
+        with few rows", called *at all*. If a future change reintroduces a
+        `SELECT ... FROM imdb_bulk_ratings` read into a Python dict, this fails.
+        """
+        cache = make_cache(tmp_path)
+        cache.populate_imdb_bulk("ratings", iter((f"tt{i:07d}", "5.0") for i in range(50000)))
+        fetch_calls = track_fetch_calls(cache)
+
+        cache.populate_imdb_bulk_episodes(iter((f"tt{i:07d}", "tt0100001", "1", str(i)) for i in range(50000)))
+
+        assert fetch_calls["count"] == 0
+
+    def test_last_write_wins_on_duplicate_key_matches_file_order(self, tmp_path):
+        """Phase 1's in-memory implementation built this table as dict[key] = value, so a
+        row later in title.episode.tsv silently overwrote an earlier one sharing the same
+        (parent_id, season, episode) key. The SQL join must reproduce that exact ordering,
+        not whatever order the query planner happens to produce."""
+        cache = make_cache(tmp_path)
+        cache.populate_imdb_bulk("ratings", iter([("tt0000001", "1.0"), ("tt0000002", "2.0"), ("tt0000003", "3.0")]))
+        # All three rows share the same (parent_id, season, episode) key, in file order.
+        rows = [
+            ("tt0000001", "tt0100001", "1", "1"),
+            ("tt0000002", "tt0100001", "1", "1"),
+            ("tt0000003", "tt0100001", "1", "1"),  # last in file order -- must win
+        ]
+
+        cache.populate_imdb_bulk_episodes(iter(rows))
+
+        result = cache.query_imdb_bulk_episodes(["tt0100001"])
+        assert result == {"tt0100001": {"1": {"1": "3.0"}}}
+
+    def test_second_populate_replaces_first(self, tmp_path):
+        cache = make_cache(tmp_path)
+        cache.populate_imdb_bulk("ratings", iter([("tt0000001", "5.0"), ("tt0000002", "6.0")]))
+        cache.populate_imdb_bulk_episodes(iter([("tt0000001", "tt0100001", "1", "1")]))
+        cache.populate_imdb_bulk_episodes(iter([("tt0000002", "tt0200001", "1", "1")]))
+
+        assert cache.query_imdb_bulk_episodes(["tt0100001"]) == {}
+        assert cache.query_imdb_bulk_episodes(["tt0200001"]) == {"tt0200001": {"1": {"1": "6.0"}}}
+
+    def test_exception_mid_staging_rolls_back_episodes_table(self, tmp_path):
+        cache = make_cache(tmp_path)
+        cache.populate_imdb_bulk("ratings", iter([("tt0000001", "5.0")]))
+        cache.populate_imdb_bulk_episodes(iter([("tt0000001", "tt0100001", "1", "1")]))
+
+        def exploding_rows():
+            yield ("tt0000001", "tt0200001", "1", "1")
+            raise RuntimeError("simulated interrupted download")
+
+        with pytest.raises(RuntimeError):
+            cache.populate_imdb_bulk_episodes(exploding_rows())
+
+        # imdb_bulk_episodes must be unchanged from before the failed call -- not empty
+        # (the DELETE rolled back too) and not partially updated with the new show.
+        result = cache.query_imdb_bulk_episodes(["tt0100001", "tt0200001"])
+        assert result == {"tt0100001": {"1": {"1": "5.0"}}}
+
+    def test_leaves_no_staging_table_behind(self, tmp_path):
+        # imdb_episode_staging is a TEMP table, scoped to this Cache's own connection - a
+        # fresh connection to the same file (what table_exists() uses) would never see it
+        # regardless of whether it was dropped, so check the temp schema on the actual
+        # connection populate_imdb_bulk_episodes used.
+        cache = make_cache(tmp_path)
+        cache.populate_imdb_bulk("ratings", iter([("tt0000001", "5.0")]))
+        cache.populate_imdb_bulk_episodes(iter([("tt0000001", "tt0100001", "1", "1")]))
+        count = cache.connection.execute("SELECT count(name) FROM sqlite_temp_master WHERE type='table' AND name='imdb_episode_staging'").fetchone()[0]
+        assert count == 0
 
 
 class TestQueryImdbBulkEpisodes:

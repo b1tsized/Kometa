@@ -1420,29 +1420,70 @@ class Cache:
                 if batch:
                     cursor.executemany(insert_sql, batch)
 
+    def populate_imdb_bulk_episodes(self, row_iter, batch_size=50000):
+        """Populate imdb_bulk_episodes from raw `(imdb_id, parent_id, season, episode)` rows
+        (title.episode.tsv's own columns - `imdb_id` is the *episode's* tconst, not the
+        show's), joining each row against imdb_bulk_ratings by `imdb_id` entirely in SQL so
+        the ratings table is never read into a Python dict. imdb_bulk_ratings must already be
+        populated and fresh before calling this - the join reads whatever is there.
+
+        `row_iter` is passed through unfiltered (every title.episode.tsv row, matched or not),
+        so the staging table temporarily holds the full ~9.8M-row episode dataset - on SQLite's
+        own temp storage (page-cache-bounded, spilling to a temp file, per PRAGMA temp_store),
+        never as a Python list/dict. The whole point of this method is keeping Python's own
+        memory footprint at "batch_size rows in flight", not "the dataset" - moving cost from
+        Python heap to SQLite's temp store is the trade, not a loophole around it.
+
+        Mechanics: `row_iter` streams (bounded to `batch_size` rows in memory at a time, same
+        as populate_imdb_bulk) into a TEMP staging table via batched `executemany`, then one
+        `INSERT OR REPLACE ... SELECT ... JOIN ... ORDER BY <staging rowid>` performs the join
+        and the replace-on-conflict in a single statement. The `ORDER BY` is load-bearing, not
+        cosmetic: `INSERT ... SELECT` inserts rows in exactly the order the SELECT yields them,
+        and OR REPLACE resolves each row's primary-key conflict as it is inserted, so processing
+        the joined rows in the same order title.episode.tsv itself would produce (the staging
+        table's rowid = insertion order, since nothing ever updates or deletes from it) makes
+        a later duplicate `(parent_id, season, episode)` replace an earlier one - reproducing
+        the pre-cache in-memory implementation's `dict[key] = value` last-write-wins semantics
+        exactly, rather than leaving replacement order to whatever join plan SQLite happens to
+        pick. Everything - staging population, the join-insert, and the DELETE it replaces -
+        runs inside the one transaction this method's `with self.connection` block opens, so an
+        interruption anywhere (including one raised by `row_iter` itself) rolls back the whole
+        population, leaving imdb_bulk_episodes exactly as it was before this call. Returns
+        sqlite3's row count for the join-insert statement - the number of joined rows
+        processed, which counts a duplicate-key replacement each time it occurs, so it can
+        exceed the table's final distinct row count. Informational only (fed to
+        update_imdb_bulk_state's row_count column), not used for any control flow.
+        """
+        with self.connection as connection:
+            with closing(connection.cursor()) as cursor:
+                cursor.execute("DROP TABLE IF EXISTS imdb_episode_staging")
+                cursor.execute("CREATE TEMP TABLE imdb_episode_staging (imdb_id TEXT, parent_id TEXT, season TEXT, episode TEXT)")
+                insert_staging_sql = "INSERT INTO imdb_episode_staging(imdb_id, parent_id, season, episode) VALUES(?, ?, ?, ?)"
+                batch = []
+                for row in row_iter:
+                    batch.append(row)
+                    if len(batch) >= batch_size:
+                        cursor.executemany(insert_staging_sql, batch)
+                        batch = []
+                if batch:
+                    cursor.executemany(insert_staging_sql, batch)
+                cursor.execute("DELETE FROM imdb_bulk_episodes")
+                cursor.execute("""
+                    INSERT OR REPLACE INTO imdb_bulk_episodes (parent_id, season, episode, rating)
+                    SELECT s.parent_id, s.season, s.episode, r.rating
+                    FROM imdb_episode_staging s
+                    JOIN imdb_bulk_ratings r ON s.imdb_id = r.imdb_id
+                    ORDER BY s.rowid
+                """)
+                row_count = cursor.rowcount
+                cursor.execute("DROP TABLE imdb_episode_staging")
+        return row_count
+
     def query_imdb_bulk_ratings(self, imdb_ids):
         """Batch-fetch ratings for `imdb_ids`, chunking the IN(...) clause at 900 placeholders
         (SQLite's default parameter limit is 999). Returns {imdb_id: rating}; ids with no row
         are simply absent from the result."""
         return self._query_imdb_bulk_map("imdb_bulk_ratings", "imdb_id", "rating", imdb_ids)
-
-    def query_imdb_bulk_ratings_all(self):
-        """Return the entire imdb_id -> rating mapping from imdb_bulk_ratings.
-
-        Populating imdb_bulk_episodes requires joining every title.episode.tsv row against
-        its own rating by imdb_id, but the working set of ids is only known by reading that
-        (multi-million row) file - there is no id list to chunk against like
-        query_imdb_bulk_ratings takes. Re-downloading title.ratings.tsv a second time just to
-        build that join in memory would defeat the point of caching it, so the caller instead
-        reads the whole (already-fresh, already on disk) table here in one query. Only used by
-        the episode-population join, never by get_rating."""
-        results = {}
-        with self.connection as connection:
-            with closing(connection.cursor()) as cursor:
-                cursor.execute("SELECT imdb_id, rating FROM imdb_bulk_ratings")
-                for row in cursor.fetchall():
-                    results[row["imdb_id"]] = row["rating"]
-        return results
 
     def query_imdb_bulk_genres(self, imdb_ids):
         """Batch-fetch genres for `imdb_ids`, chunked like query_imdb_bulk_ratings. Genres are

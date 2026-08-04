@@ -1114,27 +1114,23 @@ class IMDb:
         self.cache.update_imdb_bulk_state("basics", counted["n"])
 
     def _populate_episode_bulk(self):
-        # Read whole, not chunked by id: the id set is only known by reading
-        # title.episode.tsv itself, and a second title.ratings.tsv download just to
-        # chunk that lookup would reintroduce the redundant download prefetch() exists
-        # to remove. See Cache.query_imdb_bulk_ratings_all for the full rationale.
-        ratings = self.cache.query_imdb_bulk_ratings_all()
+        # The rating join against imdb_bulk_ratings happens entirely in SQL inside
+        # cache.populate_imdb_bulk_episodes - title.ratings.tsv's ~1.7M rows never enter
+        # a Python dict here. This method only streams title.episode.tsv's own raw rows
+        # (imdb_id is the *episode's* tconst) through, unfiltered; the join in SQLite is
+        # what decides which rows have a rating and are therefore kept.
         logger.info("Processing IMDb rating for episodes. This may take a while...")
         with self._interface_rows("episode") as (rows, progress):
-            counted = {"n": 0}
 
-            def joined_rows():
-                for i, (imdb_id, parent_id, season_num, episode_num) in enumerate(rows, 1):
+            def raw_rows():
+                for i, row in enumerate(rows, 1):
                     if i % 100000 == 0:
                         logger.ghost(f"Processing IMDb rating for episodes: {progress() * 100:6.2f}%")
-                    if imdb_id not in ratings:
-                        continue
-                    counted["n"] += 1
-                    yield parent_id, season_num, episode_num, ratings[imdb_id]
+                    yield row
 
-            self.cache.populate_imdb_bulk("episode", joined_rows())
+            row_count = self.cache.populate_imdb_bulk_episodes(raw_rows())
         logger.exorcise()
-        self.cache.update_imdb_bulk_state("episode", counted["n"])
+        self.cache.update_imdb_bulk_state("episode", row_count)
 
     def get_rating(self, imdb_id):
         if imdb_id in self._prefetched_ratings:
