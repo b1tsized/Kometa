@@ -78,6 +78,33 @@ class FakeTVDbLibrary:
         return self._show_item
 
 
+class FakeMovie:
+    def __init__(self, rating_key, title):
+        self.ratingKey = rating_key
+        self.title = title
+
+
+class FakeMultiKeyLibrary:
+    """Library stand-in that records whether filter_and_save_items() batches
+    its fetch_item() calls with a fetch_items() cache warm-up first."""
+
+    def __init__(self, movie_map=None, show_map=None, items_by_key=None):
+        self.movie_map = movie_map or {}
+        self.show_map = show_map or {}
+        self.imdb_map = {}
+        self.items_by_key = items_by_key or {}
+        self.fetch_item_calls = []
+        self.fetch_items_calls = []
+
+    def fetch_item(self, rating_key):
+        self.fetch_item_calls.append(rating_key)
+        return self.items_by_key[rating_key]
+
+    def fetch_items(self, rating_keys):
+        self.fetch_items_calls.append(list(rating_keys))
+        return [self.items_by_key[rk] for rk in rating_keys]
+
+
 # ═══════════════════════════════════════════════════════════════════════
 # Helpers
 # ═══════════════════════════════════════════════════════════════════════
@@ -281,6 +308,75 @@ class TestFilterAndSaveItems:
         assert "3 Episodes Expanded from 2 IDs" in logger.info_messages
         assert "2 Unique Episodes Kept" in logger.info_messages
         assert builder.found_items == [ep1, ep2]
+
+    def test_batches_fetch_items_for_a_multi_key_id_before_individual_fetch(self, monkeypatch):
+        """An ID that maps to multiple rating keys (e.g. duplicate content
+        across libraries) should warm the cache with a single fetch_items()
+        call before fetch_item() is called for each key individually, and
+        the resulting items must still come out in the original order."""
+        monkeypatch.setattr(builder_module, "logger", FakeLogger())
+        monkeypatch.setattr(builder_module, "Movie", FakeMovie)
+        monkeypatch.setattr(builder_module.util, "item_title", lambda item: item.title)
+        movie1 = FakeMovie(501, "Movie One")
+        movie2 = FakeMovie(502, "Movie Two")
+        library = FakeMultiKeyLibrary(movie_map={123: [501, 502]}, items_by_key={501: movie1, 502: movie2})
+        builder = make_builder(builder_level="movie", libraries=[library], library=library, parts_collection=False)
+
+        builder.filter_and_save_items([(123, "tmdb")])
+
+        assert library.fetch_items_calls == [[501, 502]]
+        assert library.fetch_item_calls == [501, 502]
+        assert builder.found_items == [movie1, movie2]
+
+    def test_single_key_id_does_not_call_fetch_items(self, monkeypatch):
+        """The common case -- one ID resolving to exactly one rating key --
+        should skip the batch call entirely and go straight to fetch_item(),
+        same as before this change."""
+        monkeypatch.setattr(builder_module, "logger", FakeLogger())
+        monkeypatch.setattr(builder_module, "Movie", FakeMovie)
+        monkeypatch.setattr(builder_module.util, "item_title", lambda item: item.title)
+        movie1 = FakeMovie(501, "Movie One")
+        library = FakeMultiKeyLibrary(movie_map={123: [501]}, items_by_key={501: movie1})
+        builder = make_builder(builder_level="movie", libraries=[library], library=library, parts_collection=False)
+
+        builder.filter_and_save_items([(123, "tmdb")])
+
+        assert library.fetch_items_calls == []
+        assert library.fetch_item_calls == [501]
+        assert builder.found_items == [movie1]
+
+    def test_ignored_keys_are_excluded_from_the_batch(self, monkeypatch):
+        """Ignored rating keys must never reach fetch_item() *or*
+        fetch_items() -- the pre-filter has to run before the batch call.
+
+        Uses id_type "number", which (unlike "tmdb") resolves rating keys
+        purely from movie_map/show_map with no id-level ignore_ids gate --
+        filtering happens entirely via _rating_key_is_ignored() on the
+        resolved rating keys, which is exactly the code path
+        active_keys/fetch_items() sits in front of.
+        """
+        monkeypatch.setattr(builder_module, "logger", FakeLogger())
+        monkeypatch.setattr(builder_module, "Movie", FakeMovie)
+        monkeypatch.setattr(builder_module.util, "item_title", lambda item: item.title)
+        movie2 = FakeMovie(502, "Movie Two")
+        movie3 = FakeMovie(503, "Movie Three")
+        library = FakeMultiKeyLibrary(
+            movie_map={123: [501, 502, 503], 999: [501]},
+            items_by_key={502: movie2, 503: movie3},
+        )
+        builder = make_builder(
+            builder_level="movie",
+            libraries=[library],
+            library=library,
+            parts_collection=False,
+            ignore_ids=[999],
+        )
+
+        builder.filter_and_save_items([(123, "number")])
+
+        assert library.fetch_items_calls == [[502, 503]]
+        assert library.fetch_item_calls == [502, 503]
+        assert builder.found_items == [movie2, movie3]
 
 
 # ═══════════════════════════════════════════════════════════════════════

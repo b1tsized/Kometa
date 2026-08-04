@@ -26,6 +26,7 @@ from modules.util import Failed, LimitReached, MappingConvertError, OverlayError
 logger = util.logger
 
 PLEX_RETRY = retry(stop=stop_after_attempt(6), wait=wait_fixed(10), retry=retry_if_not_exception_type((BadRequest, NotFound, Unauthorized, Failed)), reraise=True)
+FETCH_ITEMS_CHUNK_SIZE = 100
 SAVE_MULTI_EDITS_RETRY_DELAYS = (2, 5)
 SAVE_MULTI_EDITS_RETRY_WAIT = wait_chain(*[wait_fixed(delay) for delay in SAVE_MULTI_EDITS_RETRY_DELAYS])
 
@@ -942,6 +943,68 @@ class Plex(Library):
     @PLEX_RETRY
     def fetchItems(self, uri_args):
         return self.Plex.fetchItems(f"/library/sections/{self.Plex.key}/all{'' if uri_args is None else uri_args}")
+
+    @PLEX_RETRY
+    def fetchItemsByKeys(self, rating_keys):
+        return self.PlexServer.fetchItems(rating_keys)
+
+    def fetch_items(self, rating_keys):
+        """Batch-fetch multiple rating keys, chunked at ``FETCH_ITEMS_CHUNK_SIZE`` per request.
+
+        This is the multi-key counterpart to ``fetch_item``: plexapi translates a list of
+        ints into a single ``/library/metadata/1,2,3`` request (see ``fetchItemsByKeys``),
+        so a large batch of cold rating keys costs a handful of requests instead of one
+        request per key.
+
+        Keys already present in ``cached_items`` are skipped -- they are not re-requested.
+        Every item Plex returns is seeded into ``cached_items`` at listing weight
+        (``is_full=False``), following the same convention as ``get_all()``: never
+        downgrade an entry that has already been fully reloaded (``is_full=True``).
+
+        Plex omits unknown/deleted rating keys from the response instead of erroring, so
+        a chunk containing a stale key still returns every item that does exist. If an
+        entire chunk request fails with ``BadRequest``/``NotFound`` (e.g. every key in
+        that chunk is gone), that chunk is treated the same way -- skipped, not fatal --
+        and the remaining chunks still run.
+
+        Returns every found item (already-cached and newly-fetched) for the requested
+        rating keys, in no guaranteed order; keys that don't correspond to a real item
+        are simply absent from the result, mirroring how ``fetch_item`` raises only for
+        the single key it was asked for. Callers that need items in request order or by
+        key should still resolve each key through ``fetch_item``/``cached_items`` after
+        calling this -- it exists to warm the cache, not to replace per-item lookups.
+        """
+        keys = []
+        seen = set()
+        for rating_key in rating_keys:
+            key = int(rating_key)
+            if key not in seen:
+                seen.add(key)
+                keys.append(key)
+
+        found = []
+        to_fetch = []
+        for key in keys:
+            cached = self.cached_items.get(key)
+            if cached is not None:
+                found.append(cached[0])
+            else:
+                to_fetch.append(key)
+
+        for i in range(0, len(to_fetch), FETCH_ITEMS_CHUNK_SIZE):
+            chunk = to_fetch[i : i + FETCH_ITEMS_CHUNK_SIZE]
+            try:
+                results = self.fetchItemsByKeys(chunk)
+            except (BadRequest, NotFound) as e:
+                logger.trace(e)
+                continue
+            for item in results:
+                cached = self.cached_items.get(item.ratingKey)
+                if cached is None or not cached[1]:
+                    self.cached_items[item.ratingKey] = (item, False)
+                found.append(item)
+
+        return found
 
     def get_all(self, builder_level=None, load=False):
         cache_top_level = builder_level in [None, "show", "artist", "movie"]

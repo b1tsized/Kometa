@@ -380,6 +380,147 @@ class TestFetchItem:
         with pytest.raises(util.Failed, match="not found"):
             plex.fetch_item(999)
 
+    def test_single_key_fetch_item_does_not_use_batch_path(self):
+        """fetch_item()'s single-key path must keep working unchanged -- it
+        should never route through fetch_items()/fetchItemsByKeys()."""
+        from plexapi.video import Movie
+
+        item = MagicMock(spec=Movie)
+        item.ratingKey = 999
+        plex = make_plex()
+        plex.fetchItem = MagicMock(return_value=item)
+        plex.fetchItemsByKeys = MagicMock()
+        plex.item_reload = MagicMock()
+
+        result = plex.fetch_item(999)
+
+        assert result is item
+        plex.fetchItemsByKeys.assert_not_called()
+        plex.fetchItem.assert_called_once_with(999)
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# fetch_items
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class TestFetchItems:
+    """fetch_items() is the multi-key counterpart to fetch_item(): it chunks a
+    list of rating keys into <=100-key requests (plexapi turns a list of ints
+    into one ``/library/metadata/1,2,3`` request), seeds cached_items for
+    whatever Plex returns following get_all()'s (item, False) / never-
+    downgrade convention, and tolerates Plex silently omitting unknown or
+    deleted keys from a chunk's response instead of erroring.
+    """
+
+    @staticmethod
+    def _echo_fetcher():
+        """A fetchItemsByKeys stand-in that returns one item per requested key."""
+        return MagicMock(side_effect=lambda chunk: [make_plex_item(rating_key=rk) for rk in chunk])
+
+    def test_cold_fetch_of_1000_keys_issues_about_10_requests(self):
+        plex = make_plex()
+        plex.fetchItemsByKeys = self._echo_fetcher()
+
+        keys = list(range(1, 1001))
+        result = plex.fetch_items(keys)
+
+        assert plex.fetchItemsByKeys.call_count == 10
+        for call in plex.fetchItemsByKeys.call_args_list:
+            assert len(call.args[0]) <= 100
+        assert len(result) == 1000
+        for rk in keys:
+            assert plex.cached_items[rk] == (plex.cached_items[rk][0], False)
+
+    def test_chunks_at_exactly_100_keys_per_request(self):
+        plex = make_plex()
+        plex.fetchItemsByKeys = self._echo_fetcher()
+
+        plex.fetch_items(list(range(1, 101)))
+        assert plex.fetchItemsByKeys.call_count == 1
+
+        plex.fetch_items(list(range(101, 202)))  # 101 more keys -> 2 more chunks
+        assert plex.fetchItemsByKeys.call_count == 1 + 2
+
+    def test_cached_keys_are_not_rerequested(self):
+        cached_item = make_plex_item(rating_key=10)
+        plex = make_plex(cached_items={10: (cached_item, False)})
+        plex.fetchItemsByKeys = self._echo_fetcher()
+
+        result = plex.fetch_items([10, 11])
+
+        plex.fetchItemsByKeys.assert_called_once_with([11])
+        assert cached_item in result
+
+    def test_all_keys_cached_skips_network_entirely(self):
+        cached_item = make_plex_item(rating_key=10)
+        plex = make_plex(cached_items={10: (cached_item, True)})
+        plex.fetchItemsByKeys = MagicMock()
+
+        result = plex.fetch_items([10])
+
+        plex.fetchItemsByKeys.assert_not_called()
+        assert result == [cached_item]
+
+    def test_missing_key_in_chunk_does_not_raise_and_returns_found_items(self):
+        """Plex silently omits an unknown/deleted rating key from the response
+        instead of erroring for the whole chunk -- verified against
+        plexapi.base.PlexObject.fetchItems, which just parses whatever the
+        server hands back with no per-key existence check."""
+        plex = make_plex()
+        found_item = make_plex_item(rating_key=20)
+        plex.fetchItemsByKeys = MagicMock(return_value=[found_item])
+
+        result = plex.fetch_items([20, 21])
+
+        assert result == [found_item]
+        assert 20 in plex.cached_items
+        assert 21 not in plex.cached_items
+
+    def test_chunk_raising_not_found_is_skipped_not_fatal(self):
+        from plexapi.exceptions import NotFound as PlexNotFound
+
+        plex = make_plex()
+        plex.fetchItemsByKeys = MagicMock(side_effect=PlexNotFound("gone"))
+
+        result = plex.fetch_items([30, 31])
+
+        assert result == []
+        assert plex.cached_items == {}
+
+    def test_seeded_entries_use_is_full_false(self):
+        plex = make_plex()
+        item = make_plex_item(rating_key=40)
+        plex.fetchItemsByKeys = MagicMock(return_value=[item])
+
+        plex.fetch_items([40])
+
+        assert plex.cached_items[40] == (item, False)
+
+    def test_does_not_downgrade_an_existing_full_entry(self):
+        full_item = make_plex_item(rating_key=50)
+        listing_item = make_plex_item(rating_key=50)
+        plex = make_plex()
+        plex.cached_items[50] = (full_item, True)
+        plex.fetchItemsByKeys = MagicMock(return_value=[listing_item])
+
+        result = plex.fetch_items([50])
+
+        # Key 50 is already cached, so it's filtered out before any network
+        # call is made -- it's never handed to fetchItemsByKeys in the first
+        # place, let alone downgraded.
+        plex.fetchItemsByKeys.assert_not_called()
+        assert plex.cached_items[50] == (full_item, True)
+        assert result == [full_item]
+
+    def test_duplicate_keys_in_request_are_deduplicated(self):
+        plex = make_plex()
+        plex.fetchItemsByKeys = self._echo_fetcher()
+
+        plex.fetch_items([70, 70, 70])
+
+        plex.fetchItemsByKeys.assert_called_once_with([70])
+
 
 # ═══════════════════════════════════════════════════════════════════════
 # get_all
