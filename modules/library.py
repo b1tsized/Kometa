@@ -47,6 +47,10 @@ class Library(ABC):
         self.plex_map = {}
         self.plex_map_levels = set()
         self.cached_items = {}
+        # Subclasses (currently only Plex) may repopulate this with real data, but
+        # item_cache() (below) clears it unconditionally on every Library instance, so the
+        # base class must be the one to define it rather than leaving it to a subclass.
+        self._all_items = []
         self.run_again = []
         self.type = ""
         self.config = config

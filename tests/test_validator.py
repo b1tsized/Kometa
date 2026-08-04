@@ -292,6 +292,25 @@ def test_schema_type_error_is_an_error(tmp_path, monkeypatch):
     assert any("visible_home" in e or "typed.yml" in e for e in errors)
 
 
+def test_schema_blank_container_size_validates_cleanly(tmp_path, monkeypatch):
+    """Regression: a YAML-null `container_size:` (key present, no value) is treated by
+    modules/config.py's check_container_size() as not-explicit and falls back to the
+    default -- the same "missing -> use default" behaviour as a blank timeout/db_cache.
+    The schema must accept it too, or --validate-file rejects a config the runtime
+    accepts fine."""
+    monkeypatch.setattr(validator_module, "logger", FakeLogger())
+    config = "plex:\n" "  url: http://localhost:32400\n" "  token: fake-token\n" "  container_size:\n" "tmdb:\n" "  apikey: fake-apikey\n" "libraries:\n" "  Movies:\n" "    collection_files: []\n"
+    v = make_validator(
+        tmp_path,
+        config,
+        level="syntax",
+        validate_schema=True,
+        schema_path=SCHEMA_DIR,
+    )
+    passed, errors, warnings = v.validate()
+    assert errors == [], f"blank container_size should validate cleanly against config-schema.json: {errors}"
+
+
 def test_schema_gap_report_deduplicates_across_files(tmp_path, monkeypatch):
     monkeypatch.setattr(validator_module, "logger", FakeLogger())
     config = _VALID_CONFIG_STUB + "libraries:\n" "  Movies:\n" "    collection_files:\n" "      - file: collections/a.yml\n" "      - file: collections/b.yml\n"

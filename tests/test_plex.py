@@ -561,7 +561,8 @@ class TestGetAll:
     def test_seeded_item_fetch_issues_no_network_call(self):
         """Load-bearing: fetch_item() for a rating key seeded by get_all()
         must not fall through to a network fetchItem call — that redundant
-        per-item request is exactly what Task 7 removes."""
+        per-item request is exactly the one get_all()'s cached_items seeding
+        eliminates."""
         item = make_plex_item(rating_key=301, type="episode")
         plex = make_plex(_all_items=[])
         self._mock_listing(plex, [item])
@@ -797,6 +798,19 @@ class TestItemCache:
         assert result is fresh_item
         plex.fetchItem.assert_called_once_with(101)
         plex.item_reload.assert_called_once_with(fresh_item)
+
+    def test_all_items_is_defined_on_library_base_class(self):
+        """Regression: item_cache() clears self._all_items unconditionally on every
+        Library instance (see modules/library.py), but that attribute was previously
+        only ever set in Plex.__init__ -- a layering inversion, since Plex is just one
+        Library subclass. Library.__init__ (the ABC) must define it directly rather
+        than relying on a subclass to have set it first."""
+        import inspect
+
+        from modules.library import Library
+
+        source = inspect.getsource(Library.__init__)
+        assert "self._all_items" in source, "Library.__init__ must initialise self._all_items itself, not rely on a subclass (e.g. Plex) to have set it first."
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -1095,7 +1109,10 @@ class TestGetItemDisplayTitle:
         plex = make_plex()
         assert plex.get_item_display_title(item, sort=True) == "Artist Sort Album Album Sort"
         item.artist.assert_called_once()
-        assert plex.cached_items[55] == (artist, True)
+        # is_full=False: item_reload() is the only site allowed to write is_full=True (see
+        # plex.py:1186's include*=False + _autoReload=False contract); _parent_title_sort's
+        # fetch_parent() call doesn't go through it, so the seed must stay not-full.
+        assert plex.cached_items[55] == (artist, False)
 
     # ── Season ───────────────────────────────────────────────────────────
 
@@ -1127,7 +1144,8 @@ class TestGetItemDisplayTitle:
         plex = make_plex()
         assert plex.get_item_display_title(item, sort=True) == "Show Sort Season 3"
         item.show.assert_called_once()
-        assert plex.cached_items[60] == (show, True)
+        # is_full=False -- see the comment on the Album case above.
+        assert plex.cached_items[60] == (show, False)
 
     # ── Episode ──────────────────────────────────────────────────────────
 
@@ -1159,7 +1177,8 @@ class TestGetItemDisplayTitle:
         plex = make_plex()
         assert plex.get_item_display_title(item, sort=True) == "Show Sort S01E02"
         item.show.assert_called_once()
-        assert plex.cached_items[70] == (show, True)
+        # is_full=False -- see the comment on the Album case above.
+        assert plex.cached_items[70] == (show, False)
 
     def test_cached_parent_with_empty_titlesort_falls_back_instead_of_returning_empty(self):
         """The failure mode called out in the task: a cached (possibly listing-shape)
@@ -1175,7 +1194,8 @@ class TestGetItemDisplayTitle:
         plex = make_plex(cached_items={70: (stale_parent, False)})
         assert plex.get_item_display_title(item, sort=True) == "Real Show Sort S01E02"
         item.show.assert_called_once()
-        assert plex.cached_items[70] == (real_show, True)
+        # is_full=False -- see the comment on the Album case above.
+        assert plex.cached_items[70] == (real_show, False)
 
     # ── default branch (Movie/Show/Artist/Track) ────────────────────────
 

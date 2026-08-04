@@ -2628,9 +2628,15 @@ class Plex(Library):
 
         Falls back to ``fetch_parent()`` (``.show()``/``.artist()``, a network call) on
         a cache miss or an unusable cached value, exactly as the unconditional call this
-        replaces did, then seeds the now-full parent back into ``cached_items`` (never
-        downgrading an already-full entry) so later calls for the same parent resolve
-        without a repeat fetch.
+        replaces did, then seeds the parent back into ``cached_items`` as not-full
+        (``is_full=False``, never downgrading an already-full entry). ``is_full=True`` is
+        reserved for objects that went through ``item_reload()`` -- which requests with
+        every ``include*`` disabled and sets ``item._autoReload = False`` -- and
+        ``fetch_parent()`` does neither, so marking it full here would let plexapi issue
+        hidden reloads on later attribute access. Seeding as not-full still means later
+        calls for the same parent resolve from ``cached_items`` without a repeat network
+        fetch; it just leaves the cheap ``item_reload()`` for whichever consumer needs the
+        parent's full attribute set next, same as any other listing-shape object.
         """
         if parent_rating_key is not None:
             cached = self.cached_items.get(parent_rating_key)
@@ -2642,7 +2648,7 @@ class Plex(Library):
         if parent_rating_key is not None:
             cached = self.cached_items.get(parent_rating_key)
             if cached is None or not cached[1]:
-                self.cached_items[parent_rating_key] = (parent, True)
+                self.cached_items[parent_rating_key] = (parent, False)
         return parent.titleSort
 
     def get_item_display_title(self, item_to_sort, sort=False):

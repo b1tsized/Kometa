@@ -287,9 +287,20 @@
         },
         "container_size": {
           "description": "Number of items requested per page when listing library items from this Plex server",
-          "type": "integer",
-          "minimum": 100,
-          "maximum": 2000
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 100,
+              "maximum": 2000
+            },
+            {
+              "type": "string",
+              "pattern": "^$"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "clean_bundles": {
           "description": "true/false - If 'true', cleans metadata bundles on this Plex server",
@@ -372,9 +383,20 @@
         },
         "container_size": {
           "description": "Number of items requested per page when listing library items from this Plex server",
-          "type": "integer",
-          "minimum": 100,
-          "maximum": 2000
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 100,
+              "maximum": 2000
+            },
+            {
+              "type": "string",
+              "pattern": "^$"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "clean_bundles": {
           "description": "true/false - If 'true', cleans metadata bundles on this Plex server",

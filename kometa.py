@@ -928,17 +928,23 @@ def run_config(config, stats):
                         logger.info("")
                         logger.separator(f"{library.name} Library Run Again")
                         logger.info("")
-                        library.map_guids(library.cache_items())
-                        for builder in library.run_again:
-                            logger.info("")
-                            logger.separator(f"{builder.name} Collection in {library.name}")
-                            logger.info("")
-                            try:
-                                amount_added += builder.run_collections_again()
-                            except Failed as e:
-                                library.notify(e, collection=builder.name, critical=False)
-                                logger.stacktrace()
-                                logger.error(e)
+                        # Wrapped in item_cache() so cached_items/_all_items (populated by
+                        # cache_items() below) are released once this library's run-again
+                        # collections finish, matching the main run_order loop's wrap above --
+                        # otherwise they accumulate across every run-again library for the
+                        # life of the process.
+                        with library.item_cache():
+                            library.map_guids(library.cache_items())
+                            for builder in library.run_again:
+                                logger.info("")
+                                logger.separator(f"{builder.name} Collection in {library.name}")
+                                logger.info("")
+                                try:
+                                    amount_added += builder.run_collections_again()
+                                except Failed as e:
+                                    library.notify(e, collection=builder.name, critical=False)
+                                    logger.stacktrace()
+                                    logger.error(e)
                         # logger.remove_library_handler(library.mapping_name)
                     except Exception as e:
                         library.notify(get_critical_error_message(e))
