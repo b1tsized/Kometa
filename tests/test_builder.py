@@ -106,6 +106,7 @@ def make_builder(**attrs) -> CollectionBuilder:
         "details": {"show_filtered": False, "show_unfiltered": False, "only_filter_missing": False},
         "filtered_keys": {},
         "found_items": [],
+        "_found_keys": set(),
         "do_report": False,
         "obj": None,
         "name": "Test Collection",
@@ -397,6 +398,70 @@ class TestFilterAndSaveItems:
         assert "3 Episodes Expanded from 2 IDs" in logger.info_messages
         assert "2 Unique Episodes Kept" in logger.info_messages
         assert builder.found_items == [ep1, ep2]
+
+    def test_preserves_first_seen_order_across_overlapping_batches(self, monkeypatch):
+        """Regression test for the ratingKey-set de-dup (GitHub issue #9): the O(n^2)
+        `item not in self.found_items` scan and the O(1) `item.ratingKey not in
+        self._found_keys` replacement must produce identical first-seen order, since
+        add_to_collection later truncates found_items *by index* for size-limited
+        collections/playlists."""
+        logger = FakeLogger()
+        monkeypatch.setattr(builder_module, "logger", logger)
+        monkeypatch.setattr(builder_module, "Episode", FakeEpisode)
+        monkeypatch.setattr(builder_module.util, "item_title", lambda item: item.title)
+        ep1 = FakeEpisode(201, "Episode 1")
+        ep2 = FakeEpisode(202, "Episode 2")
+        ep3 = FakeEpisode(203, "Episode 3")
+        builder = _episode_builder(
+            FakeTVDbLibrary(
+                FakeShow(
+                    "Example Show",
+                    seasons={2: FakeSeason([ep1, ep2])},
+                    episodes={(2, 1): ep1, (2, 3): ep3},
+                )
+            )
+        )
+        # Batch 1 (e.g. a "tvdb_season" builder): introduces ep1, ep2.
+        builder.filter_and_save_items([("383275_2", "tvdb_season")])
+        # Batch 2 (e.g. a following "tvdb_episode" builder in the same collection):
+        # re-encounters ep1 and introduces ep3. filter_and_save_items is called once
+        # per (method, value) builder entry against the same CollectionBuilder, so
+        # found_items must accumulate in first-seen order across calls.
+        builder.filter_and_save_items([("383275_2_1", "tvdb_episode"), ("383275_2_3", "tvdb_episode")])
+        assert builder.found_items == [ep1, ep2, ep3]
+
+    def test_dedup_pass_never_invokes_item_eq(self, monkeypatch):
+        """The optimisation itself: a plain list-contents assertion would pass against
+        the old `item not in self.found_items` scan too. This test instead counts
+        __eq__ invocations during the de-dup pass and asserts there are none, so it
+        fails if a future edit reverts to comparing item objects instead of ratingKeys."""
+        logger = FakeLogger()
+        monkeypatch.setattr(builder_module, "logger", logger)
+        monkeypatch.setattr(builder_module, "Episode", FakeEpisode)
+        monkeypatch.setattr(builder_module.util, "item_title", lambda item: item.title)
+
+        eq_calls = []
+
+        class CountingEqEpisode(FakeEpisode):
+            def __eq__(self, other):
+                eq_calls.append((self.ratingKey, getattr(other, "ratingKey", None)))
+                return self.ratingKey == getattr(other, "ratingKey", None)
+
+            def __hash__(self):
+                return hash(self.ratingKey)
+
+        ep1 = CountingEqEpisode(201, "Episode 1")
+        ep2 = CountingEqEpisode(202, "Episode 2")
+        # ep1/ep2 repeated within a single season's episode list forces the de-dup
+        # check to run against a non-empty found_items/found-keys collection more
+        # than once, which is exactly the case the old O(n^2) scan would call
+        # __eq__ for.
+        builder = _episode_builder(FakeTVDbLibrary(FakeShow("Example Show", seasons={2: FakeSeason([ep1, ep2, ep1, ep2])})))
+
+        builder.filter_and_save_items([("383275_2", "tvdb_season")])
+
+        assert builder.found_items == [ep1, ep2]
+        assert eq_calls == []
 
 
 # ═══════════════════════════════════════════════════════════════════════

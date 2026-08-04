@@ -1140,6 +1140,7 @@ class CollectionBuilder:
         self.has_tmdb_filters = False
         self.has_imdb_filters = False
         self.found_items = []
+        self._found_keys = set()  # ratingKey mirror of found_items for O(1) de-dup; see add_to_collection truncation note
         self.filtered_items = []
         self.filtered_keys = {}
         self.run_again_movies = []
@@ -3992,7 +3993,7 @@ class CollectionBuilder:
             if not isinstance(item, (Movie, Show, Season, Episode, Artist, Album, Track)):
                 logger.error(f"{self.Type} Error: Item: {item} is an invalid type")
                 continue
-            if item not in self.found_items:
+            if item.ratingKey not in self._found_keys:
                 if item.ratingKey in self.filtered_keys:
                     if self.details["show_filtered"] is True:
                         logger.info(f"{name} {self.Type} | X | {self.filtered_keys[item.ratingKey]}")
@@ -4000,6 +4001,7 @@ class CollectionBuilder:
                     current_title = util.item_title(item)
                     if self.check_filters(item, f"{(' ' * (max_length - len(str(i))))}{i}/{total}") and self.check_value_filter(item):
                         self.found_items.append(item)
+                        self._found_keys.add(item.ratingKey)
                         if self.details["show_unfiltered"] is True:
                             logger.info(f"{name} {self.Type} | = | {current_title}")
                     else:
@@ -4467,6 +4469,12 @@ class CollectionBuilder:
         for i, item in enumerate(self.found_items, 1):
             if self.limit and amount_added + self.beginning_count - len([r for _, r in self.remove_item_map.items() if r is not None]) >= self.limit:
                 logger.info(f"{self.Type} Limit reached")
+                # NOTE: this truncates found_items but not _found_keys, so the set can hold ratingKeys
+                # no longer present in the list. That's safe today: add_to_collection runs once, after all
+                # filter_and_save_items calls for this builder (each collection/playlist/overlay gets a
+                # fresh CollectionBuilder), so _found_keys is never consulted again for this instance. If
+                # filter_and_save_items is ever called again on this builder after this point, _found_keys
+                # must be rebuilt from found_items here (e.g. self._found_keys = {i.ratingKey for i in self.found_items}).
                 self.found_items = self.found_items[: i - 1]
                 break
             current_operation = "=" if item.ratingKey in collection_item_keys else "+"
