@@ -9,6 +9,7 @@ plex:                              # Can be individually specified per library a
   token:                           # Enter Plex Token (REQUIRED)
   timeout: 60
   db_cache: 40
+  container_size: 500              # Number of items requested per page when listing a library (100-2000)
   clean_bundles: false
   empty_trash: false
   optimize: false

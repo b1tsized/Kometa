@@ -16,6 +16,7 @@ plex:
   token: ####################
   timeout: 60
   db_cache: 4096
+  container_size: 500
   clean_bundles: true
   empty_trash: true
   optimize: false
@@ -24,13 +25,14 @@ plex:
 
 <div class="annotate" markdown>
 
-| Attribute       | Description                                                                                                                           | Allowed Values (default in **bold**)                                      |                  Required                  |
-|:----------------|:--------------------------------------------------------------------------------------------------------------------------------------|:--------------------------------------------------------------------------|:------------------------------------------:|
-| `url`           | Plex server URL.                                                                                                                      | Any valid URL(1)<br><strong>Example:</strong> `http://192.168.1.12:32400` | :fontawesome-solid-circle-check:{ .green } |
-| `token`         | Plex server authentication token                                                                                                      | Any valid token(2)                                                        | :fontawesome-solid-circle-check:{ .green } |
-| `timeout`       | Timeout value for Plex server communication (in seconds)                                                                              | Integer, e.g. **`60`**                                                    |  :fontawesome-solid-circle-xmark:{ .red }  |
-| `db_cache`      | Plex database cache size (in MB). Plex defaults to 40                                                                                 | Integer, e.g. **`40`**                                                    |  :fontawesome-solid-circle-xmark:{ .red }  |
-| `clean_bundles` | Run [Clean Bundles](https://support.plex.tv/articles/226836308-help/) after all collection files have been processed.                 | `true`, **`false`**, or any [schedule option](schedule.md)                |  :fontawesome-solid-circle-xmark:{ .red }  |
+| Attribute        | Description                                                                                                                           | Allowed Values (default in **bold**)                                      |                  Required                  |
+|:-----------------|:--------------------------------------------------------------------------------------------------------------------------------------|:--------------------------------------------------------------------------|:------------------------------------------:|
+| `url`            | Plex server URL.                                                                                                                      | Any valid URL(1)<br><strong>Example:</strong> `http://192.168.1.12:32400` | :fontawesome-solid-circle-check:{ .green } |
+| `token`          | Plex server authentication token                                                                                                      | Any valid token(2)                                                        | :fontawesome-solid-circle-check:{ .green } |
+| `timeout`        | Timeout value for Plex server communication (in seconds)                                                                              | Integer, e.g. **`60`**                                                    |  :fontawesome-solid-circle-xmark:{ .red }  |
+| `db_cache`       | Plex database cache size (in MB). Plex defaults to 40                                                                                 | Integer, e.g. **`40`**                                                    |  :fontawesome-solid-circle-xmark:{ .red }  |
+| `container_size` | Number of items requested per page when listing items from a library                                                                 | Integer between `100` and `2000`, e.g. **`500`**                          |  :fontawesome-solid-circle-xmark:{ .red }  |
+| `clean_bundles`  | Run [Clean Bundles](https://support.plex.tv/articles/226836308-help/) after all collection files have been processed.                 | `true`, **`false`**, or any [schedule option](schedule.md)                |  :fontawesome-solid-circle-xmark:{ .red }  |
 | `empty_trash`   | Run [Empty Trash](https://support.plex.tv/articles/200289326-emptying-library-trash/) after all collection files have been processed. | `true`, **`false`**, or any [schedule option](schedule.md)                |  :fontawesome-solid-circle-xmark:{ .red }  |
 | `optimize`      | Run [Optimize Database](https://support.plex.tv/articles/226836308-help/) after all collection files have been processed.             | `true`, **`false`**, or any [schedule option](schedule.md)                |  :fontawesome-solid-circle-xmark:{ .red }  | 
 | `verify_ssl`    | Enable or disable SSL verification for Plex only                                                                                      | `true`, **`false`**, or leave **blank**                                   |  :fontawesome-solid-circle-xmark:{ .red }  |

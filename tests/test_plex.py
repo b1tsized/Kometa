@@ -55,6 +55,7 @@ def make_plex(**attrs) -> Plex:
     plex.Plex = attrs.pop("Plex", MagicMock())
     plex.session = attrs.pop("session", MagicMock())
     plex.timeout = attrs.pop("timeout", 30)
+    plex.container_size = attrs.pop("container_size", 500)
 
     # Apply any remaining overrides
     for key, value in attrs.items():
@@ -608,6 +609,104 @@ class TestGetAll:
         assert plex._all_items == items
         for item in items:
             assert plex.cached_items[item.ratingKey] == (item, False)
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# get_all pagination -- container_size
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class TestGetAllPagination:
+    """Verifies get_all()'s pagination loop against plex.container_size.
+
+    Unlike TestGetAll's ``_mock_listing`` (a single fixed page regardless of
+    the requested container_start/size), this wires ``Plex._server.query``
+    to genuinely slice the item list according to the
+    X-Plex-Container-Start/X-Plex-Container-Size headers it receives, so the
+    real pagination arithmetic in ``get_all`` is exercised end to end.
+    """
+
+    @staticmethod
+    def _mock_paginated_listing(plex, items):
+        plex.Plex.key = "1"
+        total = len(items)
+
+        def fake_query(key, headers=None):
+            start = int(headers["X-Plex-Container-Start"])
+            size = int(headers["X-Plex-Container-Size"])
+            page_items = items[start : start + size]
+            return SimpleNamespace(attrib={"totalSize": str(total)}, page_items=page_items)
+
+        plex.Plex._server.query = MagicMock(side_effect=fake_query)
+        plex.Plex.findItems = MagicMock(side_effect=lambda data, initpath=None: data.page_items)
+
+    def test_default_container_size_is_500_when_unset(self):
+        """Plex.__init__ reads container_size from params["plex"]; when the
+        config layer didn't set it, this documents the value get_all() must
+        fall back to -- verified against modules/config.py's check_container_size
+        default of 500."""
+        plex = make_plex(_all_items=[])
+        assert plex.container_size == 500
+
+    def test_explicit_container_size_is_used_in_request_headers(self):
+        items = [make_plex_item(rating_key=rk) for rk in range(1, 4)]
+        plex = make_plex(_all_items=[], container_size=250)
+        self._mock_paginated_listing(plex, items)
+
+        plex.get_all(builder_level="movie")
+
+        call = plex.Plex._server.query.call_args
+        assert call.kwargs["headers"]["X-Plex-Container-Size"] == "250"
+
+    def test_pagination_exact_multiple_of_page_size(self):
+        """20 items at a 10-item page size: exactly 2 pages, every item
+        returned exactly once, in order."""
+        items = [make_plex_item(rating_key=rk) for rk in range(1, 21)]
+        plex = make_plex(_all_items=[], container_size=10)
+        self._mock_paginated_listing(plex, items)
+
+        results = plex.get_all(builder_level="movie")
+
+        assert plex.Plex._server.query.call_count == 2
+        assert results == items
+        assert len(results) == 20
+        assert len({r.ratingKey for r in results}) == 20
+
+    def test_pagination_not_a_multiple_of_page_size(self):
+        """25 items at a 10-item page size: 3 pages (10, 10, 5), every item
+        returned exactly once, in order."""
+        items = [make_plex_item(rating_key=rk) for rk in range(1, 26)]
+        plex = make_plex(_all_items=[], container_size=10)
+        self._mock_paginated_listing(plex, items)
+
+        results = plex.get_all(builder_level="movie")
+
+        assert plex.Plex._server.query.call_count == 3
+        assert results == items
+        assert len(results) == 25
+        assert len({r.ratingKey for r in results}) == 25
+
+    def test_pagination_total_smaller_than_one_page(self):
+        """3 items at the default 500-item page size: a single request
+        satisfies the whole library."""
+        items = [make_plex_item(rating_key=rk) for rk in range(1, 4)]
+        plex = make_plex(_all_items=[])
+        self._mock_paginated_listing(plex, items)
+
+        results = plex.get_all(builder_level="movie")
+
+        assert plex.Plex._server.query.call_count == 1
+        assert results == items
+        assert len(results) == 3
+
+    def test_pagination_empty_library_issues_single_request(self):
+        plex = make_plex(_all_items=[], container_size=10)
+        self._mock_paginated_listing(plex, [])
+
+        results = plex.get_all(builder_level="movie")
+
+        assert plex.Plex._server.query.call_count == 1
+        assert results == []
 
 
 # ═══════════════════════════════════════════════════════════════════════

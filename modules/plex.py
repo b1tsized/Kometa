@@ -803,6 +803,7 @@ class Plex(Library):
             self.session = self.config.Requests.create_session()
         self.token = self.plex["token"]
         self.timeout = self.plex["timeout"]
+        self.container_size = self.plex["container_size"]
         logger.secret(self.url)
         logger.secret(self.token)
         try:
@@ -1025,7 +1026,7 @@ class Plex(Library):
         logger.info(f"Loading All {builder_level.capitalize()}s from Library: {self.name}")
         key = f"/library/sections/{self.Plex.key}/all?includeGuids=1&type={utils.searchType(builder_type)}"
         container_start = 0
-        container_size: int = plexapi.X_PLEX_CONTAINER_SIZE  # type: ignore[assignment]
+        container_size: int = self.container_size
         results = []
         total_size = 1
         while total_size > len(results) and container_start <= total_size:

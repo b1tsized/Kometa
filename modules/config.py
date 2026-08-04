@@ -632,6 +632,31 @@ class ConfigFile:
                     logger.warning(options)
             return default
 
+        def check_container_size(data, default, save=True):
+            """Validate ``plex.container_size`` (global or per-library).
+
+            Mirrors ``timeout``/``db_cache``'s "missing -> use default with a
+            warning" behavior, but an explicitly-set value that is out of range
+            or non-integer must raise a hard Config Error instead of silently
+            falling back to the default -- ``check_for_attribute`` only does
+            that when no default is supplied, so an explicit value is validated
+            with ``default=None`` to force the raise, while a missing/blank
+            value is validated with the normal default so it degrades the same
+            way the rest of the ``plex:`` block does.
+            """
+            plex_data = data.get("plex") if data else None
+            explicit = isinstance(plex_data, dict) and plex_data.get("container_size") is not None
+            return check_for_attribute(
+                data,
+                "container_size",
+                parent="plex",
+                var_type="int",
+                default=None if explicit else default,
+                int_min=100,
+                int_max=2000,
+                save=save,
+            )
+
         def parse_mass_image_operation(input_dict, image_type, allow_tmdb=False, allow_tvdb=False, allow_show_levels=False):
             image_config = input_dict.get(image_type)
             if not image_config:
@@ -1239,6 +1264,7 @@ class ConfigFile:
                 "timeout": check_for_attribute(self.data, "timeout", parent="plex", var_type="int", default=60),
                 "verify_ssl": check_for_attribute(self.data, "verify_ssl", parent="plex", var_type="bool", default_is_none=True),
                 "db_cache": check_for_attribute(self.data, "db_cache", parent="plex", var_type="int", default_is_none=True),
+                "container_size": check_container_size(self.data, 500),
             }
             for attr in ["clean_bundles", "empty_trash", "optimize"]:
                 try:
@@ -2077,6 +2103,7 @@ class ConfigFile:
                             default_is_none=True,
                             save=False,
                         ),
+                        "container_size": check_container_size(lib, self.general["plex"]["container_size"], save=False),
                     }
                     for attr in ["clean_bundles", "empty_trash", "optimize"]:
                         try:
