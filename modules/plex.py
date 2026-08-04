@@ -2618,8 +2618,8 @@ class Plex(Library):
         """Resolve a Season/Episode/Album's parent (Show/Artist) ``titleSort`` for sort-key use.
 
         Checks ``cached_items`` first so a show/artist already seeded by ``get_all()``
-        (Task 7) -- or by a prior call here -- isn't re-fetched over the network for
-        every child. A cached entry is trusted only if its ``titleSort`` is non-empty:
+        -- or by a prior call here -- isn't re-fetched over the network for every
+        child. A cached entry is trusted only if its ``titleSort`` is non-empty:
         cached parents can be listing-shape objects (``is_full=False``), and while
         plexapi's ``Video``/``Audio._loadData`` always falls back ``titleSort`` to
         ``title`` when the XML omits it (so listing-shape objects are normally fine),
