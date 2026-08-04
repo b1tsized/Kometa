@@ -1200,6 +1200,47 @@ class TestConnectionReuse:
         cache.update_letterboxd_map(False, 123, 456)
         assert cache.query_letterboxd_map(123)[0] == 456
 
+    def test_temp_store_pragma_failure_is_logged_at_debug(self, tmp_path, monkeypatch):
+        """A failed `PRAGMA temp_store = FILE` silently degrades into exactly the
+        all-in-RAM behavior the pragma exists to prevent, so it must not be swallowed
+        with a bare `except: pass` -- it must at least leave a debug trail. (The
+        pre-existing WAL pragma set just above it is intentionally left as a bare
+        `except sqlite3.Error: pass` -- only the temp_store one gets logging.)"""
+        import modules.cache as cache_module
+
+        real_connect = cache_module.sqlite3.connect
+
+        class _FailingTempStoreConnection:
+            def __init__(self, real_connection):
+                self._real = real_connection
+
+            def execute(self, sql, *args, **kwargs):
+                if sql.strip().upper().startswith("PRAGMA TEMP_STORE"):
+                    raise sqlite3.OperationalError("temp_store forced failure for test")
+                return self._real.execute(sql, *args, **kwargs)
+
+            def __enter__(self):
+                self._real.__enter__()
+                return self
+
+            def __exit__(self, exc_type, exc_val, exc_tb):
+                return self._real.__exit__(exc_type, exc_val, exc_tb)
+
+            def __getattr__(self, name):
+                return getattr(self._real, name)
+
+        def fake_connect(*args, **kwargs):
+            return _FailingTempStoreConnection(real_connect(*args, **kwargs))
+
+        monkeypatch.setattr(cache_module.sqlite3, "connect", fake_connect)
+        fake_logger = FakeLogger()
+        cache_module.logger = fake_logger
+
+        cache = Cache(config_path=str(tmp_path / "config.yml"), expiration=30)
+        _ = cache.connection  # triggers the connection property's one-time PRAGMA setup
+
+        assert any("temp_store" in msg.lower() for msg in fake_logger.debug_messages), f"Expected a debug log mentioning temp_store, got: {fake_logger.debug_messages}"
+
 
 # ═══════════════════════════════════════════════════════════════════════
 # SQL identifier validation
@@ -1252,7 +1293,9 @@ class TestImdbBulkSchema:
             assert table_exists(cache, table), f"Table {table} not created"
 
     def test_tables_are_without_rowid(self, tmp_path):
-        # WITHOUT ROWID is the point of P2-4; assert it actually landed rather than just that
+        # These tables are narrow rows keyed by a TEXT primary key, so WITHOUT ROWID
+        # saves the duplicate rowid index and one B-tree indirection per lookup -- the
+        # whole point of using it here. Assert it actually landed rather than just that
         # the table exists, by checking sqlite_master's stored DDL for each table.
         cache = make_cache(tmp_path)
         with sqlite3.connect(cache.cache_path) as connection:
@@ -1505,7 +1548,7 @@ class TestPopulateImdbBulkEpisodes:
         assert row_count == 2
 
     def test_temp_store_is_file_backed_for_the_staging_table(self, tmp_path):
-        # Round 2 fix: imdb_episode_staging (potentially ~9.8M rows) must not depend on
+        # imdb_episode_staging (potentially ~9.8M rows) must not depend on
         # whatever SQLITE_TEMP_STORE the linked libsqlite3 was compiled with - some builds
         # default TEMP TABLEs to always-memory, which would hold the whole staging table
         # in RAM regardless of anything this method does. Cache.connection pins
@@ -1524,10 +1567,10 @@ class TestPopulateImdbBulkEpisodes:
         assert cache.connection.execute("PRAGMA temp_store").fetchone()[0] == 1
 
     def test_never_fetches_rows_back_into_python(self, tmp_path):
-        """The Important review finding this fixes: populating imdb_bulk_episodes must
-        never pull imdb_bulk_ratings (or anything else) back into Python - the join must
-        happen entirely inside SQLite's own INSERT ... SELECT execution, whose result rows
-        are consumed internally and never returned to the caller. track_fetch_calls counts
+        """Populating imdb_bulk_episodes must never pull imdb_bulk_ratings (or anything
+        else) back into Python - the join must happen entirely inside SQLite's own
+        INSERT ... SELECT execution, whose result rows are consumed internally and
+        never returned to the caller. track_fetch_calls counts
         every fetchall()/fetchone() call anywhere in cache.py (same wrapping technique as
         track_executemany_flushes above); run the population against a real, non-trivial
         (50k-row) ratings table and assert fetchall/fetchone were never called - not "called

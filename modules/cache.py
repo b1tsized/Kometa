@@ -12,6 +12,11 @@ logger = util.logger
 
 SQL_IDENTIFIER_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
+# SQLite's default SQLITE_MAX_VARIABLE_NUMBER-derived parameter limit is 999; chunk IN(...)
+# clauses at 900 to stay comfortably under it. Mirrors FETCH_ITEMS_CHUNK_SIZE in modules/plex.py,
+# the same "chunk a batch lookup" idiom applied to Plex rating keys instead of IMDb ids.
+IMDB_BULK_QUERY_CHUNK_SIZE = 900
+
 
 def sql_identifier(name):
     """Guard for table/column names interpolated into SQL, where ? placeholders can't be used."""
@@ -28,8 +33,8 @@ def sql_identifier(name):
 # imdb_bulk_episodes' key is (parent_id, season, episode), and real title.episode.tsv data can
 # have multiple rows share that key - e.g. several of a show's "extra" episodes all carrying
 # season="\N", episode="\N". A plain INSERT would raise sqlite3.IntegrityError the first time
-# that happens, crashing population outright (a P2-6 violation - "do not crash"); REPLACE
-# reproduces the original last-row-wins behavior instead.
+# that happens, crashing population outright over rows that are harmless duplicates in practice;
+# REPLACE reproduces the original last-row-wins behavior instead.
 IMDB_BULK_TABLES = {
     "ratings": ("imdb_bulk_ratings", "INSERT OR REPLACE INTO imdb_bulk_ratings(imdb_id, rating) VALUES(?, ?)"),
     "basics": ("imdb_bulk_genres", "INSERT OR REPLACE INTO imdb_bulk_genres(imdb_id, genres) VALUES(?, ?)"),
@@ -428,8 +433,10 @@ class Cache:
                 # temp_store then) for no benefit, since every other cache query is either
                 # tiny or already bounded by the 900-id chunking these methods use.
                 connection.execute("PRAGMA temp_store = FILE")
-            except sqlite3.Error:
-                pass
+            except sqlite3.Error as e:
+                # Falling back here silently degrades into the all-in-RAM behavior this
+                # pragma exists to prevent (see above), so at least leave a debug trail.
+                logger.debug(f"Cache Warning: could not set PRAGMA temp_store=FILE: {e}")
             self._connection = connection
         return self._connection
 
@@ -1498,9 +1505,9 @@ class Cache:
         return row_count
 
     def query_imdb_bulk_ratings(self, imdb_ids):
-        """Batch-fetch ratings for `imdb_ids`, chunking the IN(...) clause at 900 placeholders
-        (SQLite's default parameter limit is 999). Returns {imdb_id: rating}; ids with no row
-        are simply absent from the result."""
+        """Batch-fetch ratings for `imdb_ids`, chunking the IN(...) clause at
+        IMDB_BULK_QUERY_CHUNK_SIZE placeholders (SQLite's default parameter limit is 999).
+        Returns {imdb_id: rating}; ids with no row are simply absent from the result."""
         return self._query_imdb_bulk_map("imdb_bulk_ratings", "imdb_id", "rating", imdb_ids)
 
     def query_imdb_bulk_genres(self, imdb_ids):
@@ -1515,8 +1522,8 @@ class Cache:
         ids = list(ids)
         with self.connection as connection:
             with closing(connection.cursor()) as cursor:
-                for i in range(0, len(ids), 900):
-                    chunk = ids[i : i + 900]
+                for i in range(0, len(ids), IMDB_BULK_QUERY_CHUNK_SIZE):
+                    chunk = ids[i : i + IMDB_BULK_QUERY_CHUNK_SIZE]
                     placeholders = ",".join("?" * len(chunk))
                     cursor.execute(f"SELECT {key_column}, {value_column} FROM {table_name} WHERE {key_column} IN ({placeholders})", chunk)  # nosec B608 - identifiers validated by sql_identifier(); placeholders are '?' only
                     for row in cursor.fetchall():
@@ -1531,8 +1538,8 @@ class Cache:
         parent_ids = list(parent_ids)
         with self.connection as connection:
             with closing(connection.cursor()) as cursor:
-                for i in range(0, len(parent_ids), 900):
-                    chunk = parent_ids[i : i + 900]
+                for i in range(0, len(parent_ids), IMDB_BULK_QUERY_CHUNK_SIZE):
+                    chunk = parent_ids[i : i + IMDB_BULK_QUERY_CHUNK_SIZE]
                     placeholders = ",".join("?" * len(chunk))
                     cursor.execute(f"SELECT parent_id, season, episode, rating FROM imdb_bulk_episodes WHERE parent_id IN ({placeholders})", chunk)  # nosec B608 - placeholders are '?' only
                     for row in cursor.fetchall():

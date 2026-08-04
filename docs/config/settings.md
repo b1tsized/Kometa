@@ -143,6 +143,10 @@ The available setting attributes which can be set at each level are outlined bel
 
     <div id="cache" />Allow Kometa to create and maintain a local cache database for faster subsequent processing. The cache file is created in the same directory as the configuration file.
 
+    ???+ note "Disk Space"
+
+         If any library uses an IMDb-backed rating/genre source (e.g. `mass_genre_update: imdb`, `mass_*_rating_update: imdb`), the cache database grows by roughly 400 MB to store IMDb's bulk ratings/genres/episode-ratings datasets. While that data is being populated, SQLite also writes a temporary staging table to `SQLITE_TMPDIR` (`/tmp` by default), which can transiently need several hundred more MB of free space. Worth checking on space-constrained hosts (NAS, Raspberry Pi, slim container images).
+
     ???+ danger "Critical Warning"
 
          We **strongly** advise you leave this setting to `true`
