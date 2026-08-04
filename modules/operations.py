@@ -55,6 +55,27 @@ def _image_operation_summary_rows(counts):
     return [(*key, *(results[result] for result in ("Updated", "Skipped", "Missing", "Failed"))) for key, results in sorted(rows.items())]
 
 
+def _imdb_prefetch_args(library):
+    """Return (imdb_ids, parent_ids) to pass to `IMDb.prefetch()` for this library's
+    configured mass-update operations, or (None, None) if no operation configured on
+    this library actually sources from IMDb -- signalling that prefetch() should not
+    be called at all.
+
+    imdb_ids (for get_rating/get_genres) is populated when any of the audience/critic/
+    user rating updates or the genre update lists "imdb" as a source. parent_ids (for
+    get_episode_rating, keyed by the show's IMDb id) is populated when this is a show
+    library and any episode rating update lists "imdb" as a source.
+    """
+    rating_sources = (library.mass_audience_rating_update, library.mass_critic_rating_update, library.mass_user_rating_update)
+    episode_rating_sources = (library.mass_episode_audience_rating_update, library.mass_episode_critic_rating_update, library.mass_episode_user_rating_update)
+    needs_ratings_or_genres = any(source and "imdb" in source for source in rating_sources) or bool(library.mass_genre_update and "imdb" in library.mass_genre_update)
+    needs_episode_ratings = bool(library.is_show) and any(source and "imdb" in source for source in episode_rating_sources)
+    if not needs_ratings_or_genres and not needs_episode_ratings:
+        return None, None
+    imdb_ids = list(library.imdb_map.keys())
+    return (imdb_ids if needs_ratings_or_genres else []), (imdb_ids if needs_episode_ratings else None)
+
+
 def _find_collection_trans_key(col_data):
     # Return the translation_key string from collection YAML data, or None if absent.
     if isinstance(col_data, dict):
@@ -177,6 +198,11 @@ class Operations:
 
             items = self.library.get_all()
             total_items = len(items)
+
+            if self.config.IMDb:
+                imdb_ids, parent_ids = _imdb_prefetch_args(self.library)
+                if imdb_ids is not None or parent_ids is not None:
+                    self.config.IMDb.prefetch(imdb_ids, parent_ids=parent_ids)
 
             radarr_adds = []
             sonarr_adds = []
