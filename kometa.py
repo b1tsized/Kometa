@@ -1151,75 +1151,76 @@ def run_libraries(config) -> tuple[LibraryRunStatus, bool]:
                         if mapping_name not in library.collection_names:
                             library.collection_names.append(mapping_name)
 
-            for run_type in library.run_order:
-                if run_type == "collections" and runs[run_type]:
-                    time_start = datetime.now()
-                    for metadata in library.collection_files:
-                        metadata_name = metadata.get_file_name()
-                        if config.requested_files and metadata_name not in config.requested_files:
+            with library.item_cache():
+                for run_type in library.run_order:
+                    if run_type == "collections" and runs[run_type]:
+                        time_start = datetime.now()
+                        for metadata in library.collection_files:
+                            metadata_name = metadata.get_file_name()
+                            if config.requested_files and metadata_name not in config.requested_files:
+                                logger.info("")
+                                logger.separator(f"Skipping {metadata_name} Collection File")
+                                continue
                             logger.info("")
-                            logger.separator(f"Skipping {metadata_name} Collection File")
-                            continue
-                        logger.info("")
-                        logger.separator(f"Running {metadata_name} Collection File\n{metadata.path}")
-                        collections_to_run = metadata.get_collections(config.requested_collections)
-                        if run_args["resume"] and run_args["resume"] not in collections_to_run:
+                            logger.separator(f"Running {metadata_name} Collection File\n{metadata.path}")
+                            collections_to_run = metadata.get_collections(config.requested_collections)
+                            if run_args["resume"] and run_args["resume"] not in collections_to_run:
+                                logger.info("")
+                                logger.warning(f"Collection: {run_args['resume']} not in Collection File: {metadata.path}")
+                                continue
+                            if collections_to_run:
+                                logger.info("")
+                                logger.separator(f"{'Test ' if run_args['tests'] else ''}Collections")
+                                # logger.remove_library_handler(library.mapping_name)
+                                with timings.overlay_context(False):
+                                    run_collection(config, library, metadata, collections_to_run)
+                                # logger.re_add_library_handler(library.mapping_name)
+                        library_status[library.name]["Library Collection Files"] = str(datetime.now() - time_start).split(".")[0]
+                        # Skip hub sorting on a targeted -rc or -rf run: only the requested collections/files are rebuilt, so hub_priorities only reflects those collections, not every pinned collection.
+                        targeted_run = config.requested_collections or config.requested_files
+                        if not targeted_run and (library.hub_priorities or library.auto_sort_hubs):
+                            library.sort_collection_hubs(library.hub_priorities, library.auto_sort_hubs, library.hub_config_order, library.hub_title_sorts)
+                            library.hub_priorities = {}
+                        elif targeted_run and (library.hub_priorities or library.auto_sort_hubs):
                             logger.info("")
-                            logger.warning(f"Collection: {run_args['resume']} not in Collection File: {metadata.path}")
-                            continue
-                        if collections_to_run:
+                            logger.info("Skipping Hub Sorting because a targeted Collection run (-rc or -rf) does not have the full set of hub_priority values")
+                    elif run_type == "metadata" and runs[run_type]:
+                        time_start = datetime.now()
+                        for images in library.images_files:
+                            images_name = images.get_file_name()
+                            if config.requested_files and images_name not in config.requested_files:
+                                logger.info("")
+                                logger.separator(f"Skipping {images_name} Images File")
+                                continue
                             logger.info("")
-                            logger.separator(f"{'Test ' if run_args['tests'] else ''}Collections")
-                            # logger.remove_library_handler(library.mapping_name)
-                            with timings.overlay_context(False):
-                                run_collection(config, library, metadata, collections_to_run)
-                            # logger.re_add_library_handler(library.mapping_name)
-                    library_status[library.name]["Library Collection Files"] = str(datetime.now() - time_start).split(".")[0]
-                    # Skip hub sorting on a targeted -rc or -rf run: only the requested collections/files are rebuilt, so hub_priorities only reflects those collections, not every pinned collection.
-                    targeted_run = config.requested_collections or config.requested_files
-                    if not targeted_run and (library.hub_priorities or library.auto_sort_hubs):
-                        library.sort_collection_hubs(library.hub_priorities, library.auto_sort_hubs, library.hub_config_order, library.hub_title_sorts)
-                        library.hub_priorities = {}
-                    elif targeted_run and (library.hub_priorities or library.auto_sort_hubs):
-                        logger.info("")
-                        logger.info("Skipping Hub Sorting because a targeted Collection run (-rc or -rf) does not have the full set of hub_priority values")
-                elif run_type == "metadata" and runs[run_type]:
-                    time_start = datetime.now()
-                    for images in library.images_files:
-                        images_name = images.get_file_name()
-                        if config.requested_files and images_name not in config.requested_files:
+                            logger.separator(f"Running {images_name} Images File\n{images.path}")
+                            if not run_args["tests"] and not run_args["resume"] and not run_args["collections-only"]:
+                                try:
+                                    images.update_metadata()
+                                except Failed as e:
+                                    library.notify(e)
+                                    logger.error(e)
+                        library_status[library.name]["Library Images Files"] = str(datetime.now() - time_start).split(".")[0]
+
+                        time_start = datetime.now()
+                        for metadata in library.metadata_files:
+                            metadata_name = metadata.get_file_name()
+                            if config.requested_files and metadata_name not in config.requested_files:
+                                logger.info("")
+                                logger.separator(f"Skipping {metadata_name} Metadata File")
+                                continue
                             logger.info("")
-                            logger.separator(f"Skipping {images_name} Images File")
-                            continue
-                        logger.info("")
-                        logger.separator(f"Running {images_name} Images File\n{images.path}")
-                        if not run_args["tests"] and not run_args["resume"] and not run_args["collections-only"]:
+                            logger.separator(f"Running {metadata_name} Metadata File\n{metadata.path}")
                             try:
-                                images.update_metadata()
+                                metadata.update_metadata()
                             except Failed as e:
                                 library.notify(e)
                                 logger.error(e)
-                    library_status[library.name]["Library Images Files"] = str(datetime.now() - time_start).split(".")[0]
-
-                    time_start = datetime.now()
-                    for metadata in library.metadata_files:
-                        metadata_name = metadata.get_file_name()
-                        if config.requested_files and metadata_name not in config.requested_files:
-                            logger.info("")
-                            logger.separator(f"Skipping {metadata_name} Metadata File")
-                            continue
-                        logger.info("")
-                        logger.separator(f"Running {metadata_name} Metadata File\n{metadata.path}")
-                        try:
-                            metadata.update_metadata()
-                        except Failed as e:
-                            library.notify(e)
-                            logger.error(e)
-                    library_status[library.name]["Library Metadata Files"] = str(datetime.now() - time_start).split(".")[0]
-                elif run_type == "operations" and runs[run_type] and not config.requested_files and library.library_operation:
-                    library_status[library.name]["Library Operations"] = library.Operations.run_operations()
-                elif run_type == "overlays" and runs[run_type] and (library.overlay_files or (library.remove_overlays and not config.requested_files)):
-                    library_status[library.name]["Library Overlay Files"] = library.Overlays.run_overlays()
+                        library_status[library.name]["Library Metadata Files"] = str(datetime.now() - time_start).split(".")[0]
+                    elif run_type == "operations" and runs[run_type] and not config.requested_files and library.library_operation:
+                        library_status[library.name]["Library Operations"] = library.Operations.run_operations()
+                    elif run_type == "overlays" and runs[run_type] and (library.overlay_files or (library.remove_overlays and not config.requested_files)):
+                        library_status[library.name]["Library Overlay Files"] = library.Overlays.run_overlays()
             # logger.remove_library_handler(library.mapping_name)
         except Exception as e:
             library.notify(get_critical_error_message(e))

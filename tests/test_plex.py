@@ -382,6 +382,94 @@ class TestFetchItem:
 
 
 # ═══════════════════════════════════════════════════════════════════════
+# item_cache
+# ═══════════════════════════════════════════════════════════════════════
+
+
+class TestItemCache:
+    """``Library.item_cache`` releases ``cached_items``/``_all_items`` once a
+    library's run_order finishes, but must leave the (small) ID maps alone
+    since playlists resolve items through them after every library is done.
+    """
+
+    def test_clears_caches_after_normal_completion(self):
+        item = make_plex_item(rating_key=101)
+        plex = make_plex(cached_items={101: (item, True)}, _all_items=[item])
+
+        with plex.item_cache():
+            pass
+
+        assert plex.cached_items == {}
+        assert plex._all_items == []
+
+    def test_clears_caches_and_still_reraises_on_exception(self):
+        """Regression guard: release must use try/finally, not a bare trailing call.
+
+        A bare ``yield`` followed by cleanup code never reaches that cleanup
+        when the wrapped block raises -- ``contextmanager`` re-raises the
+        exception at the ``yield`` point and, absent a ``finally``, that
+        propagates out of the generator immediately. This test fails if the
+        implementation is written that way.
+        """
+        item = make_plex_item(rating_key=101)
+        plex = make_plex(cached_items={101: (item, True)}, _all_items=[item])
+
+        class _Boom(Exception):
+            pass
+
+        with pytest.raises(_Boom):
+            with plex.item_cache():
+                raise _Boom("library blew up mid-run")
+
+        assert plex.cached_items == {}
+        assert plex._all_items == []
+
+    def test_id_maps_are_not_cleared(self):
+        """The ID maps are small and playlists need them after every library finishes."""
+        item = make_plex_item(rating_key=101)
+        id_maps = dict(
+            movie_map={"tt0111161": [101]},
+            show_map={"tt0903747": [202]},
+            imdb_map={"tt0111161": [101]},
+            anidb_map={1: [101]},
+            mal_map={1: [101]},
+            movie_rating_key_map={101: "tt0111161"},
+            show_rating_key_map={202: "tt0903747"},
+            imdb_rating_key_map={101: "tt0111161"},
+            plex_map={"tt0111161": [101]},
+        )
+        plex = make_plex(cached_items={101: (item, True)}, _all_items=[item], **id_maps)
+
+        with plex.item_cache():
+            pass
+
+        for attr, expected in id_maps.items():
+            assert getattr(plex, attr) == expected, f"{attr} should not be touched by item_cache"
+
+    def test_fetch_item_after_release_falls_back_to_network(self):
+        """After release, fetch_item must still resolve the item via a fresh fetch."""
+        from plexapi.video import Movie
+
+        stale_item = make_plex_item(rating_key=101, title="Stale Cached Copy")
+        fresh_item = MagicMock(spec=Movie)
+        fresh_item.ratingKey = 101
+
+        plex = make_plex(cached_items={101: (stale_item, False)}, _all_items=[stale_item])
+        plex.item_reload = MagicMock()
+
+        with plex.item_cache():
+            pass
+        assert plex.cached_items == {}
+
+        plex.fetchItem = MagicMock(return_value=fresh_item)
+        result = plex.fetch_item(101)
+
+        assert result is fresh_item
+        plex.fetchItem.assert_called_once_with(101)
+        plex.item_reload.assert_called_once_with(fresh_item)
+
+
+# ═══════════════════════════════════════════════════════════════════════
 # delete
 # ═══════════════════════════════════════════════════════════════════════
 
